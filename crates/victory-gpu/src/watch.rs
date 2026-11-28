@@ -315,6 +315,10 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): nothing to sort out.
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -359,6 +363,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    if spans() {
+        asked = merged(asked);
+    }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -569,11 +576,26 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     } else {
         Vec::new()
     };
+    let spans = spans();
+    if spans {
+        ahead = merged(ahead);
+    }
     for (i, &(start, end)) in ranges.iter().enumerate() {
         if start >= end || published(start, end) || known.get(i).copied().unwrap_or(false) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if spans {
+            // Only what no asking of this submission holds yet: a page
+            // asked again would be reset with nothing new to tell.
+            for (a, b) in gaps(&ahead, first, last) {
+                if let Some(pages) = kernel_written(a, b) {
+                    written.extend(pages);
+                    cover_run(&mut ahead, a, b);
+                }
+            }
+            continue;
+        }
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
@@ -642,6 +664,74 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
+/// Whether a submission's asking asks each page once, and the journal
+/// answers a range that lies across touching askings of it
+/// (`VICTORY_ASK_SPANS=1`; off by default). Ranges the submission refreshes
+/// overlap (copies of the same memory), and one that lay partly in what was
+/// asked was asked again whole; and every look at the asked ranges went
+/// through all of them. With the switch they are kept in order and as one
+/// where they touch, looked up by halves, and only the pages no asking holds
+/// are asked.
+fn spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPANS").is_some_and(|v| v == "1"))
+}
+
+/// Page ranges in order, those that overlap or touch as one.
+fn merged(mut runs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    runs.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (a, b) in runs {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Whether pages `[first, last)` lie in one of `runs`: in order and apart
+/// ([`merged`]) with [`spans`], else as they come.
+fn holds(runs: &[(usize, usize)], first: usize, last: usize) -> bool {
+    if spans() {
+        let i = runs.partition_point(|r| r.0 <= first);
+        return i > 0 && last <= runs[i - 1].1;
+    }
+    runs.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+/// The parts of pages `[first, last)` in none of `runs` (in order, apart).
+fn gaps(runs: &[(usize, usize)], first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = first;
+    for &(a, b) in &runs[runs.partition_point(|r| r.1 <= first)..] {
+        if at >= last {
+            break;
+        }
+        if a > at {
+            out.push((at, a.min(last)));
+        }
+        at = at.max(b);
+    }
+    if at < last {
+        out.push((at, last));
+    }
+    out
+}
+
+/// `[a, b)` added to `runs`, which stay in order and apart.
+fn cover_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    let i = runs.partition_point(|r| r.1 < a);
+    let mut end = i;
+    let (mut a, mut b) = (a, b);
+    while end < runs.len() && runs[end].0 <= b {
+        a = a.min(runs[end].0);
+        b = b.max(runs[end].1);
+        end += 1;
+    }
+    runs.splice(i..end, [(a, b)]);
+}
+
 fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
     if pieces.len() < 2 {
         return;
@@ -666,10 +756,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    holds(&j.ahead, first, last).then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -681,7 +768,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +852,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !holds(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -2812,6 +2899,28 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::{cover_run, gaps, merged};
+
+    #[test]
+    fn asked_pages_are_kept_apart_and_only_the_rest_is_asked() {
+        let mut runs = merged(vec![(10, 20), (30, 40), (15, 25), (40, 45), (60, 70)]);
+        assert_eq!(runs, [(10, 25), (30, 45), (60, 70)]);
+        assert_eq!(gaps(&runs, 12, 24), []);
+        assert_eq!(gaps(&runs, 0, 100), [(0, 10), (25, 30), (45, 60), (70, 100)]);
+        assert_eq!(gaps(&runs, 20, 35), [(25, 30)]);
+        assert_eq!(gaps(&runs, 46, 50), [(46, 50)]);
+        assert_eq!(gaps(&[], 3, 4), [(3, 4)]);
+        cover_run(&mut runs, 25, 30);
+        assert_eq!(runs, [(10, 45), (60, 70)]);
+        cover_run(&mut runs, 50, 55);
+        assert_eq!(runs, [(10, 45), (50, 55), (60, 70)]);
+        cover_run(&mut runs, 0, 100);
+        assert_eq!(runs, [(0, 100)]);
+    }
 }
 
 #[cfg(test)]

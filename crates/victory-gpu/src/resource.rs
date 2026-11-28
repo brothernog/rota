@@ -511,6 +511,7 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident(&host.device, &texture);
+    crate::pcmem::made(&texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -572,6 +573,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident(&host.device, &texture);
+            crate::pcmem::made(&texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -1750,6 +1752,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    // The controller's door first: neither the floor nor a limit passes it.
+    if crate::vram::on()
+        && let Some([budget, used, ..]) = memory
+    {
+        let projected =
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+        return crate::vram::admit(projected, budget) && limit.is_none_or(|limit| filled < limit);
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -2102,6 +2112,12 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
+        // Against the lowest budget of the last 2 s, with what is in use
+        // as measured, less what was let go and is on its way back.
+        Some([budget, used, ..]) if crate::vram::on() => crate::host::vram_keep(
+            crate::vram::planning(budget),
+            used.saturating_sub(crate::pool::texture_room()).saturating_sub(crate::vram::pending()),
+        ),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
@@ -2189,6 +2205,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if crate::vram::on() {
+        crate::vram::released(bytes);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2201,6 +2220,13 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Bytes of the host copies of textures the title fills alive now: what
+/// [`let_go_idle`] may let go (`crate::vram`).
+#[cfg(windows)]
+pub(crate) fn filled_bytes() -> u64 {
+    KINDS[1].load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -2604,6 +2630,8 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        // Committed (a reserved one has no heap, and is not counted).
+        crate::pcmem::made(t);
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });

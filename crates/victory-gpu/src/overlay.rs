@@ -346,7 +346,18 @@ fn log_pc(s: &Stats) {
     } else {
         String::new()
     };
-    tracing::info!("PC memory by the line that asked for it: {}{staging}{blocks}", by_site(&crate::pcmem::sites()));
+    let (card, pc): (Vec<_>, Vec<_>) =
+        crate::pcmem::sites().into_iter().partition(|r| matches!(r.0, Some((_, crate::pcmem::Kind::Card))));
+    tracing::info!("PC memory by the line that asked for it: {}{staging}{blocks}", by_site(&pc));
+    let counted = crate::pcmem::card_total();
+    let used = s.vram.map(|v| (v[1] * GB) as i64);
+    tracing::info!(
+        counted_mb = counted >> 20,
+        card_used_mb = used.map(|u| u >> 20),
+        uncounted_mb = used.map(|u| (u - counted) >> 20),
+        "card memory by the line that asked for it: {}",
+        by_site(&card)
+    );
 }
 
 /// The census's sites holding 1 MB or more, most first (16 at most), as
