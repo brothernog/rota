@@ -462,10 +462,27 @@ pub(super) fn lean_bits(raw: Option<&str>) -> u32 {
     raw.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0) & 255
 }
 
+/// `VICTORY_LEAN_LITERAL=1`: the half of [`lean_math`] bit 1 for a literal
+/// alone. A finite non-zero literal times anything in the D3D9 multiply is
+/// the plain product (one instruction; the console's sign differs only for a
+/// -0 operand, -0 here and +0 there); every other D3D9 multiply stays exact.
+/// Bit 1 whole made the far trees red on an RTX 3050 (2026-11-28); this tells
+/// which half did. Part of the translation, as [`lean_math`].
+pub fn lean_literal() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN_LITERAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEAN_LITERAL").is_ok_and(|v| v.trim() == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`lean_math`], for its thread only.
     pub(super) static TEST_LEAN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The same for [`lean_literal`].
+    pub(super) static TEST_LEAN_LITERAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
@@ -4153,7 +4170,7 @@ impl<'a> Lower<'a> {
         if lean_math() & 8 != 0 {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
-        if lean_math() & 1 != 0 {
+        if lean_math() & 1 != 0 || lean_literal() {
             for k in [a, b] {
                 if let Some(x) = self.s.m.float_k(k) {
                     if x == 0.0 {
@@ -4164,6 +4181,8 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        if lean_math() & 1 != 0 {
             // NaN or either zero -> +0: the console's sign for 0 * -x too
             // (a -0 here turned a later reciprocal into -inf).
             let m = self.s.m.bin(c, Bin::Mul, a, b);

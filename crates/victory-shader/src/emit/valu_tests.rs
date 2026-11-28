@@ -2109,6 +2109,37 @@ fn lean_forms_give_the_exact_ones_but_at_nan_and_zero_sign() {
     }
 }
 
+/// `VICTORY_LEAN_LITERAL` writes a D3D9 multiply by a finite literal as the
+/// plain product, which gives the exact form's results but a zero's sign,
+/// and leaves a multiply of two registers exact, as it was.
+#[test]
+fn lean_literal_is_the_plain_product_of_a_constant_only() {
+    const MINUS_ONE: u16 = 243;
+    let build = |body: &[u32], on: bool| {
+        lower::TEST_LEAN_LITERAL.set(Some(on));
+        let shader = build_valu_cs(body);
+        lower::TEST_LEAN_LITERAL.set(None);
+        shader
+    };
+    let registers = vop3(0x107, 0, vgpr(1), vgpr(2), 0).to_vec();
+    assert_eq!(build(&registers, false).dxil, build(&registers, true).dxil, "a multiply of registers changed");
+    let by_constant = vop3(0x107, 0, vgpr(1), MINUS_ONE, 0).to_vec();
+    let shaders = [build(&by_constant, false), build(&by_constant, true)];
+    assert!(shaders[1].dxil.len() < shaders[0].dxil.len(), "not shorter");
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let cases: Vec<[u32; 4]> = numbers.iter().map(|x| [x.to_bits(), 0, 0, 0]).collect();
+    let mut got: [Vec<(String, u32)>; 2] = [Vec::new(), Vec::new()];
+    for (shader, out) in shaders.iter().zip(&mut got) {
+        run_cases(shader, &cases, |backend, _, _, r| out.push((backend.to_string(), r)));
+    }
+    for (case, ((b0, was), (b1, is))) in cases.iter().cycle().zip(got[0].iter().zip(&got[1])) {
+        assert_eq!(b0, b1);
+        let (x, y) = (f32::from_bits(*was), f32::from_bits(*is));
+        let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+        assert!(same, "{:?} on {b0}: {x} ({was:#x}), lean {y} ({is:#x})", f32::from_bits(case[0]));
+    }
+}
+
 /// `VICTORY_LEAN_MATH` bits 8 and 128 keep a reciprocal of zero finite and
 /// of the zero's sign, and a square root of a negative at 0; bit 64 (here
 /// with 128: the `arcp` flag) writes a module the host accepts.
