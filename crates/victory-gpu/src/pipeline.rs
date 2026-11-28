@@ -200,6 +200,33 @@ impl Shader {
     }
 }
 
+/// Says once whether the program `victory_shader::emit::water_tile_slots`
+/// rewrites is the one this copy of the title has: the container, then its
+/// length and code hash.
+// shortcut: repeats that module's identity so the check needs no new warm-up;
+// move it there with the next translator change.
+#[cfg(windows)]
+fn water_tile_note(c: &victory_shader::Container, programs: &[victory_shader::NativeProgram]) {
+    const CONTAINER: [u8; 16] =
+        [0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4];
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if c.digest != CONTAINER || SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let fnv = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+    };
+    for p in programs {
+        tracing::info!(
+            stage = ?p.stage,
+            wave64 = p.wave64,
+            bytes = p.code.len(),
+            code_known = p.code.len() == 2112 && fnv(&p.code) == 0x377a_8d97_4fb8_631f,
+            "the water light's tile-list program (VICTORY_WATER_TILE_SLOTS)"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
@@ -210,6 +237,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    water_tile_note(&c, &programs);
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
