@@ -84,7 +84,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let freed = pool.reclaim(now(), limit, true);
         crate::residency::note_freed(freed as u64 * staging_block());
     }
-    if stats_on() {
+    // (The line, not the per-texture look of `stats_on`, with the controller.)
+    if stats_on() || crate::vram::on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
             stats();
@@ -106,6 +107,17 @@ const REST: u64 = 2500;
 
 fn now() -> u64 {
     crate::host::now_ms()
+}
+
+/// Whether textures go into the fullest block with room
+/// (`VICTORY_VRAM_CONTROL=1`): the first one with room is often one that
+/// was nearly empty, which then never empties and goes back (1,445 MB of
+/// textures held 2,432 MB of blocks in one run).
+fn textures_fullest() -> bool {
+    #[cfg(windows)]
+    return crate::vram::on();
+    #[cfg(not(windows))]
+    false
 }
 
 pub(crate) fn on() -> bool {
@@ -164,11 +176,11 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
@@ -184,10 +196,12 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        self.1 -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -238,15 +252,19 @@ struct Pool<B> {
     retry_growth_at: u64,
     /// Bytes of each block.
     block: fn() -> u64,
+    /// Whether a piece comes from the fullest block with room, not the first.
+    fullest: fn() -> bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool::with_block(most, texture_block)
+        let mut pool = Pool::with_block(most, texture_block);
+        pool.fullest = textures_fullest;
+        pool
     }
 
     const fn with_block(most: usize, block: fn() -> u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block, fullest: || false }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -273,13 +291,22 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if (self.fullest)() {
+            // The fewest free bytes first: the emptier blocks drain and go.
+            let mut order: Vec<(u64, usize)> = (self.blocks.iter().enumerate())
+                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.1 >= len).map(|b| (b.free.1, i)))
+                .collect();
+            order.sort_unstable();
+            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -864,6 +891,39 @@ mod tests {
         let c = pool.census();
         assert_eq!((c.resting, c.free, c.ranges, c.largest, c.wide), (0, BLOCK / 2, 1, BLOCK / 2, BLOCK / 2));
         assert_eq!(c.full, [0, 0, 1, 0]);
+    }
+
+    /// Ranges count their free bytes; the fullest block with room takes a
+    /// piece, and an empty one stays empty.
+    #[test]
+    fn the_fullest_block_with_room_takes_the_piece() {
+        let mut r = Ranges::new(1024);
+        assert_eq!(r.take(100, 64), Some(0));
+        assert_eq!(r.take(10, 64), Some(128));
+        assert_eq!(r.1, 1024 - 110);
+        r.give(0, 100);
+        r.give(128, 10);
+        assert_eq!(r.1, 1024);
+        let mut pool: Pool<u32> = Pool { fullest: || true, ..Pool::new(4) };
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (a, ..) = pool.take(BLOCK / 4, 512, 0, make).unwrap();
+        let (b, ..) = pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        let (c, ..) = pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        assert_eq!((a.block, b.block, c.block), (0, 0, 1));
+        // Block 0 is 3/4 full, block 1 half: block 0 first, first-fit too.
+        assert_eq!(pool.take(BLOCK / 8, 512, 0, make).unwrap().0.block, 0);
+        // Block 0 has 1/8 left: a piece of 1/4 goes to block 1, not to a new one.
+        assert_eq!(pool.take(BLOCK / 4, 512, 0, make).unwrap().0.block, 1);
+        // Freed and rested, block 0 holds 1/8 and block 1 3/4: block 1 first,
+        // where first-fit would take block 0.
+        pool.give(a, 0);
+        pool.give(b, 0);
+        pool.rested(REST);
+        assert_eq!(pool.take(BLOCK / 16, 512, REST, make).unwrap().0.block, 1);
     }
 
     #[test]
