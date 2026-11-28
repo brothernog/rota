@@ -2898,6 +2898,25 @@ impl State {
                     );
                 }
             }
+            // The card has no room for a new block of textures
+            // (`crate::pool::gate`): the host copy this slot wants is made
+            // first, before anything of the slot changes. If no block there
+            // is has a place for it, it is not made and the slot waits as
+            // one with nothing new does: it shows what it showed, and is
+            // looked at again after 1, 2, 4, ... frames. (A bake cannot
+            // wait: its textures get their block.) From fxceless/victory-fork
+            // 2eade68c (GPL-3.0).
+            if room && !baking && !only && crate::pool::full() {
+                let view = heap.handle(index).and_then(crate::descriptor::view);
+                let wanted = view.as_ref().and_then(crate::descriptor::host::placed_texture).or(view);
+                if let Some(View::Shader(wanted, _)) = wanted
+                    && crate::resource::title_fills(wanted as This)
+                    && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
+                {
+                    host.texture_slot_later(index, write, frame, most);
+                    continue;
+                }
+            }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
