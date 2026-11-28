@@ -482,8 +482,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    // `VICTORY_HOST_MAX_WAVE=32` (`VICTORY_HOST_RDNA`: 1 unless that): as the runtime translates on
+    // a card of 32-lane waves; unset, as on an RDNA card of 64.
+    let wave = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    victory_shader::emit::set_host_max_wave(wave);
+    victory_shader::emit::set_host_rdna(std::env::var("VICTORY_HOST_RDNA").map_or(wave == 64, |v| v == "1"));
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
