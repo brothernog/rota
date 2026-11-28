@@ -3146,6 +3146,9 @@ impl State {
             once!("passes that only serve rays are left out (VICTORY_RT_MISS=1, builder off; VICTORY_RT_SKIN, VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS =1 run them)");
             return;
         }
+        if crate::pipeline::skips_water_light(self.pipeline as This) {
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4318,6 +4321,9 @@ impl State {
         if crate::pipeline::skips_rt_skin(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::framelog::count(crate::framelog::K::DroppedRtOff, 1);
+            return false;
+        }
+        if crate::pipeline::skips_water_light(self.pipeline as This) {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

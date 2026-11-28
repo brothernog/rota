@@ -482,6 +482,30 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     }
 }
 
+/// The water's two tiled light programs (shader hashes). On a host of
+/// 32-lane waves they leave the open sea under a flat light layer, with the
+/// water itself only in screen tiles they miss.
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+
+/// Whether a dispatch of `this` is left out because it is one of
+/// [`WATER_LIGHT`] on a host of 32-lane waves. Without them the sea is right
+/// (darker, no light of its own depth); `VICTORY_WATER_LIGHT=1` runs them.
+/// RTX 3050, boat save: the layer and the tiles gone, the card's wait 10.3 ->
+/// 8.0 ms a frame, the median frame rate the same. After
+/// trustno1-coder/VIctory-NVIDIA 35c1560 (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn skips_water_light(this: This) -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    !this.is_null()
+        && pipeline(this).water_light
+        && *SKIP.get_or_init(|| {
+            let skip = victory_shader::emit::host_settings()[0] == 32
+                && std::env::var_os("VICTORY_WATER_LIGHT").is_none_or(|v| v != "1");
+            tracing::info!(skip, "the water's tiled light on this host (VICTORY_WATER_LIGHT=1 runs it)");
+            skip
+        })
+}
+
 /// Says once per kind that a shadow-mask program was dispatched, and whether
 /// it is left out: which kinds a scene runs.
 #[cfg(windows)]
@@ -628,6 +652,9 @@ struct Pipeline {
     /// ([`for_rays`]).
     #[cfg(windows)]
     rt_only: RayOnly,
+    /// One of the water's tiled light programs ([`skips_water_light`]).
+    #[cfg(windows)]
+    water_light: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -840,6 +867,8 @@ fn hand_out(
         bake,
         #[cfg(windows)]
         rt_only: shaders.iter().filter(|s| s.stage == "compute").map(|s| for_rays(&s.container)).find(|k| *k != RayOnly::No).unwrap_or(RayOnly::No),
+        #[cfg(windows)]
+        water_light: shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str())),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

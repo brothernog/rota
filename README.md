@@ -96,6 +96,9 @@ Inherited from the forks it starts from, and kept on:
   shadows read garbage; with every ray a miss they are stable, and the programs that only feed
   those structures are skipped.
 - A new texture shows in its slot only after its upload (`VICTORY_SHOW_AFTER`, on by default).
+- On 32-lane cards (NVIDIA) the water's two tiled light programs are left out: with them the open
+  sea is a flat light layer with the water only in some screen tiles. `VICTORY_WATER_LIGHT=1` runs
+  them.
 - The title's own upscaler on the Series S profile (`VICTORY_UPSCALER=6`).
 - Pipeline creation tuned for NVIDIA drivers, and wave64 programs in their wide form on 32-lane
   cards.
