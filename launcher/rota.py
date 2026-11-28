@@ -561,12 +561,16 @@ def run_ui(demo=None, tab="play"):
     else:
         threading.Thread(target=gather, daemon=True).start()
 
+    picked = {}
+
     def title_exe():
         p = settings.get("title_exe")
-        if p and os.path.isfile(p):
-            return p
         game = (st["info"] or {}).get("config", {}).get("game_dir")
-        return pick_title_exe(game) if game else None
+        key = (p, game)
+        if key not in picked:  # asked each tick: the folder is listed once per setting
+            picked.clear()
+            picked[key] = p if p and os.path.isfile(p) else pick_title_exe(game) if game else None
+        return picked[key]
 
     def blocker():
         """What keeps Start from working, in words, or None."""
@@ -651,9 +655,15 @@ def run_ui(demo=None, tab="play"):
                 for l in job.read():
                     p.feed(l)
                 if code and not demo:
-                    what = {"shaders": "Translating shaders", "warm": "Preparing", "run": "The title"}[st["phase"]]
-                    st["phase"], st["result_col"] = "idle", RED
-                    st["result"] = "%s stopped with code %d. The log says why (Logs)." % (what, code)
+                    if st["phase"] == "run":  # how a title's own exit ends is not known: no alarm
+                        st["result_col"] = DIM
+                        st["result"] = "The title closed after %s (exit code %d; the log is in Logs)." % (
+                            hms(now - st["t0"]), code)
+                    else:
+                        what = {"shaders": "Translating shaders", "warm": "Preparing"}[st["phase"]]
+                        st["result_col"] = RED
+                        st["result"] = "%s stopped with code %d. The log says why (Logs)." % (what, code)
+                    st["phase"] = "idle"
                 elif st["phase"] == "shaders":
                     st["info"]["cached"] = True
                     start_step("warm")
@@ -875,7 +885,8 @@ def run_ui(demo=None, tab="play"):
             tick_options()
         except Exception as e:  # keep the window alive on a file in flux
             print("launcher: %s" % e, file=sys.stderr)
-        root.after(50, tick)
+        # 20 a second while preparing (the bar moves), else 2: light beside a running title
+        root.after(50 if st["phase"] in ("shaders", "warm") else 500, tick)
 
     show(tab if tab in pages else "play")
     if demo:
