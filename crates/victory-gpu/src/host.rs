@@ -246,7 +246,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
+    let need = TRIPS.ask();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if mapped_shared() && TRIPS.covered(need) {
+        MAPPED[3].fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -270,7 +275,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                     None,
                     &mut made,
                 )?;
-                made.inspect(|b| crate::pcmem::committed(&props, b)).ok_or_else(windows::core::Error::empty)
+                made.inspect(|b| crate::pcmem::committed(&props, b, std::panic::Location::caller())).ok_or_else(windows::core::Error::empty)
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
@@ -292,6 +297,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        let trip = TRIPS.begin();
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
@@ -299,6 +305,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
         }
+        TRIPS.end(trip);
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -307,16 +314,69 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; \
+             {} more covered by another thread's wait (VICTORY_MAPPED_SHARE=1)",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            MAPPED[3].load(Ordering::Relaxed)
         );
     }
     Ok(())
 }
 
-/// Times, microseconds and the longest of [`mapped`].
-static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Times, microseconds and the longest of [`mapped`]'s own waits; then the
+/// calls another thread's wait covered.
+static MAPPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a [`mapped`] call whose memory an other thread's wait already
+/// covers returns without one of its own (`VICTORY_MAPPED_SHARE=1`; off by
+/// default).
+///
+/// Each call sends its copy and waits for it, one after the other under a
+/// lock: when a cutscene began, 8,600 calls of one burst summed 867 ms
+/// beside some 3,400 copies of title buffers made in the card's memory. A
+/// wait whose copy was sent after this call began was sent after this
+/// call's memory was made, and the system starts it only once every mapping
+/// asked for before it is done: the same guarantee.
+fn mapped_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_SHARE").is_some_and(|v| v == "1"))
+}
+
+/// [`mapped`]'s round trips: how many were begun, and the last one done.
+struct Trips {
+    begun: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+}
+
+static TRIPS: Trips = Trips::new();
+
+impl Trips {
+    const fn new() -> Trips {
+        Trips { begun: std::sync::atomic::AtomicU64::new(0), done: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// The first round trip a caller whose memory is made now can rely on:
+    /// the next one to begin.
+    fn ask(&self) -> u64 {
+        self.begun.load(Ordering::Acquire) + 1
+    }
+
+    /// Whether round trip `need` (from [`Self::ask`]) or a later one is done.
+    fn covered(&self, need: u64) -> bool {
+        self.done.load(Ordering::Acquire) >= need
+    }
+
+    /// A round trip begins (under [`mapped`]'s lock, before its copy is sent).
+    fn begin(&self) -> u64 {
+        self.begun.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Round trip `trip` is done (under the same lock: they end in order).
+    fn end(&self, trip: u64) {
+        self.done.store(trip, Ordering::Release);
+    }
+}
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
@@ -1943,7 +2003,8 @@ fn scratch_pool() -> bool {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    /// Each with its bytes and when it was given (ms), oldest first.
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -1954,25 +2015,58 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
+    #[cfg(test)]
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        self.give_at(thing, size, most, 0)
+    }
+
+    /// [`Self::give`] at `now` (ms, never earlier than the last).
+    fn give_at(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
+    }
+
+    /// The things given before `before` (ms) and not taken since, with
+    /// their bytes: no longer kept.
+    fn given_before(&mut self, before: u64) -> Vec<(T, u64)> {
+        let old = self.kept.partition_point(|(_, _, at)| *at < before);
+        let gone: Vec<(T, u64)> = self.kept.drain(..old).map(|(thing, size, _)| (thing, size)).collect();
+        self.bytes -= gone.iter().map(|(_, size)| size).sum::<u64>();
+        gone
     }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// How long a scratch chunk no list takes stays kept, in ms
+/// (`VICTORY_SCRATCH_SPARE_IDLE_S`; unset: for good, within [`spare_most`]).
+/// Spare chunks are upload memory, the PC's, and were kept up to 1 GiB
+/// because a list's scratch given back seconds before was read after it
+/// went ([`keep_freed`]); one taken by no list for half a minute is past
+/// that, as windows and staging buffers idle for 10 s are let go
+/// ([`ram_idle_ms`]). In one run 194 spare chunks held 353 MB of the 582 MB
+/// of scratch while the census put 1.9 GB of upload memory in use.
+fn spare_idle_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_SCRATCH_SPARE_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.max(10) * 1000))
+}
+
+/// The most bytes of scratch chunks kept while no list holds them.
+fn spare_most() -> u64 {
+    if keep_freed() { SPARE_KEPT } else { SPARE_MOST }
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -2004,9 +2098,19 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if let Some(idle) = spare_idle_ms() {
+            for (chunk, size) in spare.given_before(now.saturating_sub(idle)) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+            }
+        }
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST })
+                spare.give_at(chunk, size, spare_most(), now)
             } else {
                 Some(chunk)
             };
@@ -6633,7 +6737,7 @@ impl HostList {
                         )
                         .ok()?;
                 }
-                crate::pcmem::committed(&readback, back.as_ref()?);
+                crate::pcmem::committed(&readback, back.as_ref()?, std::panic::Location::caller());
                 Some((heap?, back?))
             })
             .as_ref()
@@ -9041,7 +9145,9 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let site = std::panic::Location::caller();
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -9072,7 +9178,7 @@ impl Host {
             )
         };
         if let Some(b) = &buffer {
-            crate::pcmem::committed(&heap, b);
+            crate::pcmem::committed(&heap, b, site);
         }
         match made {
             Ok(()) => buffer,
@@ -9083,7 +9189,10 @@ impl Host {
         }
     }
 
+    /// (Counted in [`crate::pcmem`] under the caller's line.)
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9118,7 +9227,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    crate::pcmem::committed(&heap, b);
+                    crate::pcmem::committed(&heap, b, site);
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10288,6 +10397,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.shared_buffer_paged(size, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
     }
@@ -10295,9 +10405,22 @@ impl Host {
     /// [`Self::shared_buffer`] with the CPU pages given: write-combined ones
     /// are not kept coherent with the CPU's caches, so the card writes them
     /// without a snoop (and the CPU reads them slowly).
+    #[track_caller]
     pub(crate) fn shared_buffer_paged(&self, size: u64, page: D3D12_CPU_PAGE_PROPERTY) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // A small one cut from a block made resident and mapped already
+        // (write-back pages only: the blocks' kind).
+        if page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            && let Some(cut) = crate::blocks::cut(&self.device, crate::blocks::Side::Pc, size)
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live buffer in memory the CPU maps.
+            if unsafe { cut.Map(0, None, Some(&mut data)) }.is_ok() {
+                return Some((cut, data.cast()));
+            }
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: page,
@@ -10333,7 +10456,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    crate::pcmem::committed(&heap, b);
+                    crate::pcmem::committed(&heap, b, site);
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
@@ -10442,6 +10565,10 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // A small one cut from a block made resident and mapped already.
+        if let Some(cut) = crate::blocks::cut(&self.device, crate::blocks::Side::Card, size) {
+            return Some(cut);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -10726,6 +10853,38 @@ mod spare {
         assert_eq!(spare.take(4), Some(1));
         assert_eq!(spare.take(4), None);
         assert_eq!(spare.take(1), Some(2));
+        assert_eq!(spare.bytes, 0);
+        assert!(spare.kept.is_empty());
+    }
+
+    /// A round trip covers the callers that asked before it began, not
+    /// those that asked after.
+    #[test]
+    fn a_round_trip_covers_who_asked_before_it_began() {
+        let trips = super::Trips::new();
+        let early = trips.ask();
+        assert!(!trips.covered(early), "nothing done yet");
+        let trip = trips.begin();
+        // Asked after it began: its memory may be newer than the copy sent.
+        let late = trips.ask();
+        trips.end(trip);
+        assert!(trips.covered(early));
+        assert!(!trips.covered(late));
+        let next = trips.begin();
+        trips.end(next);
+        assert!(trips.covered(late));
+    }
+
+    /// What was given before a moment and not taken goes; the rest stays.
+    #[test]
+    fn things_given_long_ago_go() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give_at(1, 4, 100, 10), None);
+        assert_eq!(spare.give_at(2, 4, 100, 20), None);
+        assert_eq!(spare.give_at(3, 2, 100, 30), None);
+        assert_eq!(spare.take(4), Some(2), "taken: not idle");
+        assert_eq!(spare.given_before(10), vec![]);
+        assert_eq!(spare.given_before(31), vec![(1, 4), (3, 2)]);
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
     }

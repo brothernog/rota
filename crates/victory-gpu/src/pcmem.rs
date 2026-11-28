@@ -3,16 +3,21 @@
 //! The system tells only a total for the card's PC-memory segment
 //! (`QueryVideoMemoryInfo`, non-local). Here every heap and committed
 //! resource we make in PC memory adds its bytes under its kind when made
-//! ([`committed`], [`title`]) and takes them away when its last
+//! ([`committed`], [`heap`], [`title`]) and takes them away when its last
 //! reference goes: a small COM object rides on it as private data, and the
 //! object's release is the resource's. Resources placed in a heap are not
-//! counted (every heap we make for them is in card memory). What the system counts and we do not is what the
+//! counted (their heap is, [`heap`]). What the system counts and we do not is what the
 //! overlay shows as unaccounted (driver spill, the runtime's own memory).
+//!
+//! Each count also goes under the line of code that asked for the memory
+//! ([`sites`]): the caller of `Host::upload_buffer` and the like
+//! (`#[track_caller]`), or the creation itself.
 //!
 //! Atomics only: a few adds per creation, nothing per frame.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::panic::Location;
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -32,16 +37,69 @@ pub(crate) enum Kind {
 
 /// The number of kinds; the overlay's columns follow [`Kind`]'s order.
 pub(crate) const KINDS: usize = 5;
+const ALL: [Kind; KINDS] = [Kind::Upload, Kind::Readback, Kind::CustomL0, Kind::Title, Kind::Other];
 
 static BYTES: [AtomicI64; KINDS] = [const { AtomicI64::new(0) }; KINDS];
 
-fn add(kind: Kind, bytes: i64) {
+/// A line of code that asks for memory.
+pub(crate) type Site = &'static Location<'static>;
+
+/// Rows of the census by site; the last one takes every site past the others.
+const SITES: usize = 256;
+
+/// Per row: the site and kind as one word (the site's address with the kind
+/// in its low bits; 0: free), the bytes held and how many objects hold them.
+static SITE_KEY: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
+static SITE_BYTES: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
+static SITE_COUNT: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
+
+/// Adds `bytes` (one object's; taken away when negative) under `kind` and
+/// site row `row`.
+fn add(kind: Kind, bytes: i64, row: usize) {
     BYTES[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    SITE_BYTES[row].fetch_add(bytes, Ordering::Relaxed);
+    SITE_COUNT[row].fetch_add(bytes.signum(), Ordering::Relaxed);
 }
 
 /// Bytes held now, by kind.
 pub(crate) fn totals() -> [i64; KINDS] {
     BYTES.each_ref().map(|b| b.load(Ordering::Relaxed))
+}
+
+/// The row of `site` and `kind`, taken if new (the last row when all are).
+fn row(site: Site, kind: Kind) -> usize {
+    // A location is aligned to 8 bytes: its low three bits are free.
+    let key = std::ptr::from_ref(site) as usize | kind as usize;
+    for (i, slot) in SITE_KEY[..SITES - 1].iter().enumerate() {
+        match slot.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return i,
+            Err(held) if held == key => return i,
+            Err(_) => {}
+        }
+    }
+    SITES - 1
+}
+
+/// One row of [`sites`]: the site and kind (`None`: the overflow row), the
+/// bytes and objects.
+pub(crate) type SiteRow = (Option<(Site, Kind)>, i64, i64);
+
+/// Sites holding PC memory now, most bytes first.
+pub(crate) fn sites() -> Vec<SiteRow> {
+    let mut out: Vec<SiteRow> = (0..SITES)
+        .filter_map(|i| {
+            let count = SITE_COUNT[i].load(Ordering::Relaxed);
+            if count == 0 {
+                return None;
+            }
+            let key = if i == SITES - 1 { 0 } else { SITE_KEY[i].load(Ordering::Acquire) };
+            // SAFETY: a key's address is that of a `'static` location ([`row`]).
+            let site = (key != 0).then(|| (unsafe { &*((key & !7) as *const Location<'static>) }, ALL[key & 7]));
+            Some((site, SITE_BYTES[i].load(Ordering::Relaxed), count))
+        })
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.1));
+    out
 }
 
 /// The kind of PC memory a heap of `props` is; `None`: card memory.
@@ -55,8 +113,9 @@ pub(crate) fn kind_of(props: &D3D12_HEAP_PROPERTIES) -> Option<Kind> {
     }
 }
 
-/// Counts `made`, a committed resource on `props`, while it lives.
-pub(crate) fn committed(props: &D3D12_HEAP_PROPERTIES, made: &ID3D12Resource) {
+/// Counts `made`, a committed resource on `props`, while it lives, under
+/// `site`.
+pub(crate) fn committed(props: &D3D12_HEAP_PROPERTIES, made: &ID3D12Resource, site: Site) {
     let Some(kind) = kind_of(props) else { return };
     // SAFETY: plain queries of a live resource.
     let bytes = unsafe {
@@ -73,13 +132,22 @@ pub(crate) fn committed(props: &D3D12_HEAP_PROPERTIES, made: &ID3D12Resource) {
             device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes
         }
     };
-    watch(made, kind, bytes);
+    watch(made, kind, bytes, site);
+}
+
+/// Counts `made`, a heap we made, while it lives (nothing if in card memory).
+pub(crate) fn heap(made: &ID3D12Heap, site: Site) {
+    // SAFETY: a plain query of a live heap.
+    let desc = unsafe { made.GetDesc() };
+    if let Some(kind) = kind_of(&desc.Properties) {
+        watch(made, kind, desc.SizeInBytes, site);
+    }
 }
 
 /// Counts `opened`, title memory opened for the card, while it lives.
-pub(crate) fn title(opened: &ID3D12Heap) {
+pub(crate) fn title(opened: &ID3D12Heap, site: Site) {
     // SAFETY: a plain query of a live heap.
-    watch(opened, Kind::Title, unsafe { opened.GetDesc() }.SizeInBytes);
+    watch(opened, Kind::Title, unsafe { opened.GetDesc() }.SizeInBytes, site);
 }
 
 #[repr(C)]
@@ -88,6 +156,7 @@ struct Tally {
     references: AtomicU32,
     kind: Kind,
     bytes: i64,
+    row: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -122,19 +191,22 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Tally>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Tally>());
-            add(gone.kind, -gone.bytes);
+            add(gone.kind, -gone.bytes, gone.row);
         }
         left
     }
 }
 
-/// Adds `bytes` under `kind` and takes them away when `object` goes. Counted
-/// twice, an object keeps the newer count (the older tally is released).
-fn watch(object: &ID3D12Object, kind: Kind, bytes: u64) {
+/// Adds `bytes` under `kind` and `site` and takes them away when `object`
+/// goes. Counted twice, an object keeps the newer count (the older tally is
+/// released).
+fn watch(object: &ID3D12Object, kind: Kind, bytes: u64, site: Site) {
     const KEY: GUID = GUID::from_u128(0x9b3e6c21_4f7a_4d0e_b5c2_1e8a7f3d6091);
-    let bytes = bytes as i64;
-    add(kind, bytes);
-    let tally = Box::into_raw(Box::new(Tally { methods: &TALLY.0, references: AtomicU32::new(1), kind, bytes }));
+    // At least one byte: the count of objects follows the sign.
+    let bytes = (bytes as i64).max(1);
+    let row = row(site, kind);
+    add(kind, bytes, row);
+    let tally = Box::into_raw(Box::new(Tally { methods: &TALLY.0, references: AtomicU32::new(1), kind, bytes, row }));
     // SAFETY: a COM object of ours with one reference, which this drops; the
     // object takes its own. If it is refused, the drop takes the bytes away.
     unsafe {
@@ -161,21 +233,29 @@ mod tests {
     fn a_tally_takes_its_bytes_back_when_released() {
         // Other-kind: nothing else makes it, so the total is ours alone.
         let before = totals()[Kind::Other as usize];
-        add(Kind::Other, 3 << 20);
+        let here: Site = Location::caller();
+        let at = row(here, Kind::Other);
+        assert_eq!(row(here, Kind::Other), at, "a site and kind keep their row");
+        assert_ne!(row(here, Kind::Upload), at, "another kind at the same site has its own");
+        add(Kind::Other, 3 << 20, at);
         let tally = Box::into_raw(Box::new(Tally {
             methods: &TALLY.0,
             references: AtomicU32::new(1),
             kind: Kind::Other,
             bytes: 3 << 20,
+            row: at,
         }));
+        let held = || sites().into_iter().find(|r| r.0 == Some((here, Kind::Other))).map(|r| (r.1, r.2));
         // SAFETY: our object with one reference; the clone adds one, both drops release.
         unsafe {
             let first = IUnknown::from_raw(tally.cast());
             let second = first.clone();
             drop(first);
             assert_eq!(totals()[Kind::Other as usize] - before, 3 << 20);
+            assert_eq!(held(), Some((3 << 20, 1)));
             drop(second);
         }
         assert_eq!(totals()[Kind::Other as usize], before);
+        assert_eq!(held(), None, "a site that holds nothing is not listed");
     }
 }
