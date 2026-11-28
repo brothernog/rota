@@ -13,7 +13,9 @@ import re
 import sys
 import time
 
-LOGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "local", "logs")
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOGS = os.path.join(HERE, "..", "..", "local", "logs")
+LAUNCHER = os.path.join(HERE, "..", "..", "launcher")  # chrome.py: the window look the launcher has
 WINDOW_S = 180
 MAX_LINES = 500
 
@@ -22,13 +24,28 @@ def rgb(r, g, b):
     return "#%02x%02x%02x" % (r, g, b)
 
 
-BG, DIM, DIMMER = rgb(12, 13, 16), rgb(140, 146, 158), rgb(104, 110, 122)
+BG, DIM, DIMMER = rgb(10, 14, 26), rgb(140, 146, 158), rgb(104, 110, 122)  # ROTA's dark blue
 WHITE, RED, GREEN, YELLOW = rgb(240, 242, 246), rgb(255, 98, 88), rgb(96, 220, 130), rgb(250, 204, 70)
 CYAN, BLUE = rgb(80, 200, 230), rgb(120, 150, 255)
-CARD = rgb(20, 22, 27)
+CARD = rgb(17, 24, 42)
 
 KEEP_WHITE = ("all made", "library", "cutscene", "named by the submissions")
 PREFIX = re.compile(r"^\W*\d{4}-\d\d-\d\dT[\d:.]+Z\s+")
+
+
+RE_RUN = re.compile(r"^run-([\w-]+?)-(diag|release)-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d(?:-(.*))?\.csv$")
+
+
+def short_run(base):
+    """A run's file name as the title bar shows it: profile, time, then its settings."""
+    m = RE_RUN.match(base)
+    if not m:
+        return base[:70]
+    text = "%s  \u00b7  %s/%s %s:%s" % (m[1], m[5], m[4], m[6], m[7])
+    if m[8]:
+        tags = m[8].replace(",", ", ")
+        text += "  \u00b7  " + (tags if len(tags) <= 48 else tags[:47] + "\u2026")
+    return text
 
 
 def newest_csv(after=0.0):
@@ -137,24 +154,25 @@ def run_ui(path_arg):
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
+    sys.path.insert(0, LAUNCHER)
+    from chrome import app_id, dress
     started = time.time()
+    app_id("panel")
     root = tk.Tk()
-    root.geometry("980x560")
-    root.configure(bg=BG)
+    root.geometry("980x580")
     # the run's name is in the title from the start: a launcher closes its own panel by it
     root.title("Rota panel — " + (os.path.basename(path_arg)[:57] if path_arg else "waiting for a run"))
     st = {"csv": None, "log": None, "path": None}
 
-    head = tk.Frame(root, bg=BG)
-    head.place(x=0, y=0, relwidth=1, height=26)
-    tk.Label(head, text="ROTA", bg=BG, fg=WHITE, font=tkfont.Font(family="Consolas", size=11, weight="bold")).pack(side="left", padx=(8, 6))
-    run_name = tk.Label(head, text="waiting for a run...", bg=BG, fg=DIMMER, font=tkfont.Font(family="Consolas", size=8))
-    run_name.pack(side="left")
-    status = tk.Label(head, text="● idle", bg=BG, fg=DIMMER, font=tkfont.Font(family="Consolas", size=8))
+    head, run_name = dress(root, "waiting for a run...", root.destroy,
+                           tkfont.Font(family="Segoe UI Black", size=13, weight="bold"),
+                           tkfont.Font(family="Segoe UI", size=9), resizable=True)
+    status = tk.Label(head, text="● idle", bg=BG, fg=DIMMER, font=tkfont.Font(family="Segoe UI", size=9))
     status.pack(side="right", padx=8)
+    bar_h = 45  # the bar and its line
 
     left = tk.Frame(root, bg=CARD)
-    left.place(relx=0, y=26, relwidth=0.4, relheight=1, height=-26)
+    left.place(relx=0, y=bar_h, relwidth=0.4, relheight=1, height=-bar_h)
     mono = tkfont.Font(family="Consolas", size=8)
     txt = tk.Text(left, bg=CARD, fg=DIM, font=mono, wrap="none", borderwidth=0, highlightthickness=0, state="disabled")
     txt.pack(fill="both", expand=True, padx=6, pady=4)
@@ -162,7 +180,7 @@ def run_ui(path_arg):
         txt.tag_configure(name, foreground=col)
 
     right = tk.Frame(root, bg=BG)
-    right.place(relx=0.4, y=26, relwidth=0.6, relheight=1, height=-26)
+    right.place(relx=0.4, y=bar_h, relwidth=0.6, relheight=1, height=-bar_h)
     strip = tk.Frame(right, bg=BG)
     strip.pack(fill="x", padx=4, pady=(0, 2))
     big = tkfont.Font(family="Consolas", size=14, weight="bold")
@@ -211,7 +229,7 @@ def run_ui(path_arg):
         txt.configure(state="disabled")
         base = os.path.basename(path)
         root.title("Rota panel — " + (base if len(base) < 60 else base[:57] + "..."))
-        run_name.configure(text=base[4:-4][:70])
+        run_name.configure(text=short_run(base))
 
     def draw():
         c = st["csv"]
@@ -407,6 +425,10 @@ def selftest_prepare():
     assert (p.step, p.done, p.total, p.finished) == ("shaders", 2000, None, False)
     p.feed("2100 shaders in the cache, 3 do not translate, 40 s")
     assert (p.done, p.step_done, p.finished) == (2100, True, True)
+    # the run's name in the title bar
+    assert short_run("run-series-s-diag-20261128-153436.csv") == "series-s  \u00b7  28/11 15:34"
+    assert short_run("run-series-x-release-20261128-090100-AUTO,FRAMES.csv").endswith("AUTO, FRAMES")
+    assert short_run("other.csv") == "other.csv"
     print("selftest-prepare ok")
 
 
@@ -414,11 +436,13 @@ def run_prepare(path):
     import tkinter as tk
     from tkinter import font as tkfont
 
-    W, H = 760, 340
+    sys.path.insert(0, LAUNCHER)
+    from chrome import app_id, dress
+    W, H = 760, 270  # the canvas, under our title bar
+    app_id("panel")
     root = tk.Tk()
-    root.geometry("%dx%d" % (W, H))
+    root.geometry("%dx%d" % (W, H + 45))
     root.resizable(False, False)
-    root.configure(bg=BG)
     # the log's name is in the title: a launcher closes this window by it
     root.title("Rota — preparing — " + os.path.basename(path)[:50])
     fams = set(tkfont.families())
@@ -427,27 +451,26 @@ def run_prepare(path):
         fam = family if family in fams else "Segoe UI"
         return tkfont.Font(family=fam, size=size, weight="bold" if bold else "normal")
 
+    dress(root, "Preparing", root.destroy, font(13, True, "Segoe UI Black"), font(9))
+
     c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0)
     c.pack(fill="both", expand=True)
     pad = 28
-    # header: the name, big, with an accent stripe
-    c.create_rectangle(pad, 26, pad + 6, 74, fill=GREEN, width=0)
-    c.create_text(pad + 18, 22, text="ROTA", anchor="nw", fill=WHITE, font=font(30, True, "Segoe UI Black"))
-    c.create_text(pad + 20, 70, text="Redemption of Them All", anchor="nw", fill=DIM, font=font(9))
-    pill = c.create_text(W - pad, 34, text="PREPARING", anchor="ne", fill=CYAN, font=font(9, True))
-    pct = c.create_text(W - pad, 50, text="", anchor="ne", fill=WHITE, font=font(26, True, "Segoe UI Semibold"))
+    # the name is in the title bar: the step leads here, the percentage on the right
+    pill = c.create_text(W - pad, 14, text="PREPARING", anchor="ne", fill=CYAN, font=font(9, True))
+    pct = c.create_text(W - pad, 30, text="", anchor="ne", fill=WHITE, font=font(26, True, "Segoe UI Semibold"))
     # step chips
     chips = [("ask", "Library check"), ("make", "Driver pipelines"), ("library", "Pipeline library"), ("shaders", "Shaders")]
     chip_ids = {}
     x = pad
     for key, label in chips:
-        dot = c.create_oval(x, 108, x + 10, 118, fill=DIMMER, width=0)
-        txt = c.create_text(x + 16, 113, text=label, anchor="w", fill=DIMMER, font=font(9))
+        dot = c.create_oval(x, 67, x + 10, 77, fill=DIMMER, width=0)
+        txt = c.create_text(x + 16, 72, text=label, anchor="w", fill=DIMMER, font=font(9))
         chip_ids[key] = (dot, txt)
         x += 30 + len(label) * 7
-    step_t = c.create_text(pad, 140, text="waiting for the log...", anchor="nw", fill=WHITE, font=font(13, True))
+    step_t = c.create_text(pad, 16, text="waiting for the log...", anchor="nw", fill=WHITE, font=font(13, True))
     # the bar: a rounded track, a fill and a moving sheen
-    by, bh, bw = 176, 14, W - 2 * pad
+    by, bh, bw = 98, 14, W - 2 * pad
 
     def rounded(x0, y0, x1, y1, color, tag):
         r = (y1 - y0) / 2
@@ -460,8 +483,8 @@ def run_prepare(path):
     rounded(pad, by, pad + bw, by + bh, CARD, "track")
     info = c.create_text(pad, by + bh + 14, text="", anchor="nw", fill=DIM, font=font(10))
     note = c.create_text(pad, by + bh + 38, text="", anchor="nw", fill=YELLOW, font=font(9), width=bw)
-    c.create_rectangle(pad, 250, pad + bw, 312, fill=CARD, width=0)
-    logt = c.create_text(pad + 10, 255, text="", anchor="nw", fill=DIMMER, font=font(8, family="Consolas"))
+    c.create_rectangle(pad, 176, pad + bw, 238, fill=CARD, width=0)
+    logt = c.create_text(pad + 10, 181, text="", anchor="nw", fill=DIMMER, font=font(8, family="Consolas"))
     c.create_text(W - pad, H - 14, text="github.com/brothernog/rota", anchor="e", fill=DIMMER, font=font(8))
 
     p, tail, st = Prep(), Tail(path), {"quiet": time.time(), "read": 0.0}

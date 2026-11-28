@@ -99,6 +99,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod window_look;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
