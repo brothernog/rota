@@ -79,6 +79,8 @@ mod pcmem;
 #[cfg(windows)]
 mod blocks;
 #[cfg(windows)]
+mod vram;
+#[cfg(windows)]
 mod residency;
 mod pixels;
 #[cfg(windows)]
