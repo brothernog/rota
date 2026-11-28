@@ -198,6 +198,47 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Whether the long runs are copied as pieces of work of [`TASK`] beside
+/// the scatters, on the same threads (`VICTORY_SEND_TASKS=1`; off by
+/// default). Else they are copied after the scatters on this thread, the
+/// submitting one, and on several threads only past 4 MiB: a submission
+/// sends about 1 MB of them, 42 MB a frame taking 4.7 to 5.1 ms.
+///
+/// Ported from VIctory-NVIDIA 041d0ee (GPL-3.0).
+fn tasks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_TASKS").is_some_and(|v| v == "1"))
+}
+
+/// The bytes of one piece of work of [`tasks`].
+const TASK: usize = 128 << 10;
+
+/// `moves` (from, to, bytes) cut to at most [`TASK`] bytes each and put in
+/// pieces of work of about [`TASK`] bytes: the copies, and each piece's
+/// first and end copy.
+fn pack(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    let mut cuts = Vec::with_capacity(moves.len());
+    let mut pieces = Vec::new();
+    let (mut first, mut bytes) = (0, 0);
+    for &(from, to, len) in moves {
+        let mut at = 0;
+        while at < len {
+            let n = TASK.min(len - at);
+            if bytes > 0 && bytes + n > TASK {
+                pieces.push((first, cuts.len()));
+                (first, bytes) = (cuts.len(), 0);
+            }
+            cuts.push((from + at, to + at, n));
+            bytes += n;
+            at += n;
+        }
+    }
+    if first < cuts.len() {
+        pieces.push((first, cuts.len()));
+    }
+    (cuts, pieces)
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -253,11 +294,27 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if tasks() {
+        let (cuts, pieces) = pack(&moves);
+        let scatters = work.len();
+        crate::land::each_under(scatters + pieces.len(), &|i| {
+            if i < scatters {
+                return one(i);
+            }
+            let (first, end) = pieces[i - scatters];
+            for &(from, to, n) in &cuts[first..end] {
+                // SAFETY: inside the copy's CPU side and the memory, whose
+                // ranges of the runs lie apart.
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
+            }
+        });
+    } else {
+        crate::land::each_under(work.len(), &one);
+        crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -334,5 +391,34 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TASK, pack};
+
+    /// Every byte of every move once, in order, no copy over [`TASK`] and
+    /// no piece of work over it but for a single copy.
+    #[test]
+    fn moves_are_packed_whole_in_pieces_of_work() {
+        let moves = vec![(0x1000, 0x10_0000, 4096), (0x9000, 0x20_0000, 2 * TASK + 5000), (0x50_0000, 0x30_0000, 100), (0x60_0000, 0x40_0000, TASK - 50)];
+        let (cuts, pieces) = pack(&moves);
+        let mut flat = Vec::new();
+        for &(from, to, n) in &cuts {
+            assert!(n <= TASK);
+            flat.extend((0..n).map(|k| (from + k, to + k)));
+        }
+        let want: Vec<(usize, usize)> = moves.iter().flat_map(|&(f, t, n)| (0..n).map(move |k| (f + k, t + k))).collect();
+        assert_eq!(flat, want);
+        let mut next = 0;
+        for &(first, end) in &pieces {
+            assert_eq!(first, next);
+            assert!(end > first);
+            assert!(cuts[first..end].iter().map(|c| c.2).sum::<usize>() <= TASK);
+            next = end;
+        }
+        assert_eq!(next, cuts.len());
+        assert_eq!(pack(&[]), (vec![], vec![]));
     }
 }
