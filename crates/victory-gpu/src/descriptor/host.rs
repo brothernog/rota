@@ -944,6 +944,46 @@ impl TextureQueue {
         self.slots.remove(&index);
     }
 
+    /// Of the slots `indices`, the ones that wait for their upload, due or
+    /// not and held or not; not the ones uploaded whole that wait for
+    /// another look (`crate::draw::State::bake_sources`; from
+    /// fxceless/victory-fork 58de9bf, GPL-3.0).
+    /// Each with why it still waits at `frame`: 0 not due yet, 1 held back
+    /// for room ([`TextureQueue::hold`]), 2 looked at before with its
+    /// memory not (all) there, 3 due and not looked at yet.
+    /// Each also with its write number, as [`TextureQueue::due`] hands it out.
+    fn queued(&self, indices: &[u32], frame: u64) -> Vec<(u32, u64, u8)> {
+        indices
+            .iter()
+            .filter_map(|&index| {
+                let w = self.slots.get(&index).filter(|w| w.checked.2 == 0)?;
+                let why = if self.held.contains_key(&index) {
+                    1
+                } else if w.due > frame {
+                    0
+                } else if w.looks > 0 || w.mapped > 0 {
+                    2
+                } else {
+                    3
+                };
+                Some((index, w.write, why))
+            })
+            .collect()
+    }
+
+    /// Puts the slots `indices` into the queue as written in `frame` and
+    /// due at once, unless they wait in it for their upload already: for
+    /// texture views a bake draw is about to sample whose host slot shows
+    /// nothing and which nothing would bring up to date (from
+    /// fxceless/victory-fork 58de9bf, GPL-3.0).
+    fn requeue(&mut self, indices: &[u32], frame: u64) {
+        for &index in indices {
+            if self.slots.get(&index).is_none_or(|w| w.checked.2 != 0) {
+                self.written(index, frame, frame, false);
+            }
+        }
+    }
+
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
     /// - first the ones looked at before (their memory was not mapped, or
@@ -1779,6 +1819,16 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// See [`TextureQueue::queued`].
+    pub(crate) fn texture_slots_queued(&self, indices: &[u32], frame: u64) -> Vec<(u32, u64, u8)> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).queued(indices, frame)
+    }
+
+    /// See [`TextureQueue::requeue`].
+    pub(crate) fn texture_slots_requeue(&self, indices: &[u32], frame: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue(indices, frame);
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -5679,6 +5729,29 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// What the queue says of slots a bake draw samples: why each still
+    /// waits, and nothing for one not in the queue.
+    #[test]
+    fn the_texture_queue_says_why_a_slot_waits() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 10, false); // due at 10
+        q.written(2, 1, 0, false);
+        q.written(3, 1, 0, false);
+        q.written(4, 1, 0, false);
+        let w = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w3, w4) = (w(&q, 3), w(&q, 4));
+        q.later(3, w3, 5, 4);
+        q.hold(4, w4, 5);
+        // Slot 3 looks again from frame 6; slot 4 is held whenever.
+        let why = |q: &TextureQueue, frame| q.queued(&[1, 2, 3, 4, 9], frame).iter().map(|s| (s.0, s.2)).collect::<Vec<_>>();
+        assert_eq!(why(&q, 5), [(1, 0), (2, 3), (3, 0), (4, 1)]);
+        assert_eq!(why(&q, 20), [(1, 3), (2, 3), (3, 2), (4, 1)]);
+        assert_eq!(q.queued(&[3], 20)[0].1, w3);
+        // Requeued: one not in the queue comes in due; one waiting stays.
+        q.requeue(&[9, 1], 7);
+        assert_eq!(why(&q, 7), [(1, 0), (2, 3), (3, 2), (4, 1), (9, 3)]);
     }
 
     /// The queue of textures picked by index serves the slots looked at
