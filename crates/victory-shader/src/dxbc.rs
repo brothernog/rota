@@ -61,6 +61,8 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// The bytes as given, before trimming to the DXBC size: what shader log hashes hash.
+    pub(crate) input: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -74,6 +76,7 @@ impl<'a> Container<'a> {
         let digest = data[4..20].try_into().expect("16 bytes");
         let version = (u16_at(data, 0x14)?, u16_at(data, 0x16)?);
         let total = u32_at(data, 0x18)? as usize;
+        let input = data;
         if total > data.len() || total < HEADER_SIZE {
             return Err(ShaderError::Malformed("container size disagrees with data"));
         }
@@ -105,6 +108,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            input,
         })
     }
 

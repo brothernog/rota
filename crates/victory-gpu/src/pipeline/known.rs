@@ -232,7 +232,8 @@ pub fn adapter() -> Option<String> {
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// not used unless [`use_library`]: what is made here is the driver's to
+/// keep).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
@@ -245,6 +246,17 @@ pub fn use_translations(dir: PathBuf) {
 /// stores made through the library fill.
 pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
+}
+
+/// From now on [`make`] on this thread only loads from the library
+/// [`use_library`] named and makes nothing: what it reports there is what
+/// the library holds. Its names are what goes to the driver (the stages'
+/// code, the root signature, the state), and a library made by another
+/// driver or card does not open, so a pipeline found there needs no making
+/// again, whatever changed in the translator. Without
+/// [`save_library`], nothing is written.
+pub fn load_only() {
+    super::library::load_only(true);
 }
 
 /// The list of static samplers is in `dir` (the runs' library folder): this

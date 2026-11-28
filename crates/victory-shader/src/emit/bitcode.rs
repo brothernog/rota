@@ -115,6 +115,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
+    /// doubles (which need the double extensions flag).
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -233,6 +236,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Written without fast-math flags (no [`Tag::Fast`] or [`Tag::Recip`] flags): a program
+    /// whose float results must be the console's bit for bit (the ordered paired FP32
+    /// reductions, fxceless/victory-fork e3307c7), while the others keep the flags.
+    pub exact_floats: bool,
 }
 
 impl Module {
@@ -846,11 +853,11 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) if self.tags.get(&i) == Some(&Tag::Fast) => {
+                    Op::Bin(op, a, b) if !self.exact_floats && self.tags.get(&i) == Some(&Tag::Fast) => {
                         // flags 1: unsafe algebra (`fast`), as DXC writes them
                         w.record(2, &[rel(*a), rel(*b), *op as u64, 1]);
                     }
-                    Op::Bin(op, a, b) if self.tags.get(&i) == Some(&Tag::Recip) => {
+                    Op::Bin(op, a, b) if !self.exact_floats && self.tags.get(&i) == Some(&Tag::Recip) => {
                         // flags 16: allow reciprocal (`arcp`)
                         w.record(2, &[rel(*a), rel(*b), *op as u64, 16]);
                     }
