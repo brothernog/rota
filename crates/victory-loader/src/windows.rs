@@ -85,10 +85,14 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
     // Opt-in title patches, each checked against the 1.0.2.1 hash and its bytes.
-    if std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
+    // The frame recorder (`VICTORY_RECORD`) holds the captured frame for 20 to
+    // 50 s (the card's memory read back, the CPU's changes compared at each
+    // submission), past the watchdog's 30 s: with it on, the watchdog is off too.
+    let recording = std::env::var_os("VICTORY_RECORD").is_some_and(|v| !v.is_empty());
+    if recording || std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
-        tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
+        tracing::info!(applied, recording, "title watchdog hooks ({} or VICTORY_RECORD)", crate::hooks::NO_WATCHDOG_ENV);
     }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
