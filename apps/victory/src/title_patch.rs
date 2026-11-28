@@ -12,6 +12,18 @@
 //!   1080p for a 4K output, 0.6667: 1440p). On Series X it is 1.0, so with
 //!   FidelityFX forced on the title renders at full output size, more than
 //!   its memory plan allows.
+//! - `VICTORY_LOD_SCALE=<scale>` (`low` 0.25, `med` 0.35, `high` 0.5, or
+//!   0.05..=1) replaces the world LOD scale the title's settings apply.
+//!   Lower is more aggressive: lower detail models from nearer, less
+//!   geometry drawn, more pop-in.
+//! - `VICTORY_SMALL_CULL=<threshold>` (`med` 2, `high` 3, `max` 4.5, or
+//!   0.25..=16) replaces its small-object cull threshold. Higher is more
+//!   aggressive: more small props left out at a distance.
+//!
+//! The last two are ported from LoverCatys/ruff-lab 31b9414 (GPL-3.0),
+//! itself adapted from ToLIManl/VIctory-Hydra ecbd78be (GPL-3.0-or-later),
+//! with the sites found by pattern here instead of fixed addresses. Their
+//! vehicle LOD bias is not: it replaces a call to the title's setter.
 //!
 //! No title address is kept here: each finds its code by a byte pattern
 //! (call and RIP-relative offsets left open) that must match exactly once in
@@ -41,6 +53,13 @@ const SCALE: &str = "41 56 56 57 53 48 83 EC 28 44 89 CB 4C 89 C6 48 89 D7 49 89
 /// The bytes of the scale method [`patch_scale`] reads and writes: all of
 /// [`SCALE`].
 const SCALE_SPAN: usize = 0x68;
+
+/// Where the title's settings apply copies the world LOD scale to its
+/// global: `vmovss xmm0, [rsi+0xd4]; vmovss [rip+d], xmm0`.
+const LOD_SCALE: &str = "C5 FA 10 86 D4 00 00 00 C5 FA 11 05 ?? ?? ?? ??";
+
+/// The same for the small-object cull threshold, at `[rsi+0x10c]`.
+const SMALL_CULL: &str = "C5 FA 10 86 0C 01 00 00 C5 FA 11 05 ?? ?? ?? ??";
 
 /// Applies the patches the environment asks for. Runs before the title's
 /// code and before any diagnostics thread starts. An error stops the launch:
@@ -87,7 +106,45 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
             );
         }
     }
+    // The settings overrides stand alone: each one found is written.
+    if let Some(Some(scale)) = requested("VICTORY_LOD_SCALE", "low|med|high or 0.05..=1", lod_scale)
+        && let Some(patch) =
+            setting_patch(image, "world LOD scale", LOD_SCALE, scale, lod_scale_code)
+    {
+        patch.write(image)?;
+    }
+    if let Some(Some(threshold)) = requested(
+        "VICTORY_SMALL_CULL",
+        "med|high|max or 0.25..=16",
+        small_cull,
+    ) && let Some(patch) = setting_patch(
+        image,
+        "small-object cull",
+        SMALL_CULL,
+        threshold,
+        small_cull_code,
+    ) {
+        patch.write(image)?;
+    }
     Ok(())
+}
+
+fn lod_scale(spec: &str) -> Option<f32> {
+    match spec.to_ascii_lowercase().as_str() {
+        "low" => Some(0.25),
+        "med" | "medium" => Some(0.35),
+        "high" => Some(0.5),
+        s => s.parse().ok().filter(|v| (0.05..=1.0).contains(v)),
+    }
+}
+
+fn small_cull(spec: &str) -> Option<f32> {
+    match spec.to_ascii_lowercase().as_str() {
+        "med" | "medium" => Some(2.0),
+        "high" | "perf" => Some(3.0),
+        "max" | "ultra" => Some(4.5),
+        s => s.parse().ok().filter(|v| (0.25..=16.0).contains(v)),
+    }
 }
 
 /// Switch `name`: `None` if unset, `Some(None)` (said why) if malformed.
@@ -154,6 +211,61 @@ fn scale_patch(image: &LoadedImage, scale: f32) -> Option<Patch> {
         rva,
         bytes,
     })
+}
+
+/// The settings copy `pattern` finds (16 bytes ending in a store to a
+/// global), rewritten by `code` to store `value` there instead.
+fn setting_patch(
+    image: &LoadedImage,
+    what: &str,
+    pattern: &str,
+    value: f32,
+    code: fn([u8; 16], f32) -> Option<[u8; 16]>,
+) -> Option<Patch> {
+    let rva = find_once(image, what, pattern)?;
+    // SAFETY: a match of a 16-byte pattern in an executable section of the
+    // mapped image, read before any title code runs.
+    let found = unsafe { std::slice::from_raw_parts((image.base() + rva) as *const u8, 16) };
+    let bytes = code(found.try_into().expect("16 bytes"), value)?;
+    Some(Patch {
+        what: format!("{what} ({value})"),
+        rva,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// The displacement of the found copy's store (`vmovss [rip+d], xmm0` at
+/// +8, so the global is at +16+d) for an instruction of ours ending at
+/// `end`.
+fn global_disp(found: &[u8; 16], end: i32) -> Option<[u8; 4]> {
+    let d = i32::from_le_bytes(found[12..16].try_into().expect("4 bytes"));
+    Some(d.checked_add(16 - end)?.to_le_bytes())
+}
+
+/// `mov eax, value; mov [rip+global], eax; vmovd xmm0, eax; nop`: xmm0
+/// holds the value afterwards, as it held the setting before.
+/// shortcut: eax is overwritten (ruff-lab's encoding, not checked against
+/// the code after it); a crash or odd settings with this on point here.
+fn lod_scale_code(found: [u8; 16], value: f32) -> Option<[u8; 16]> {
+    let mut code = [0x90; 16];
+    code[0] = 0xB8;
+    code[1..5].copy_from_slice(&value.to_le_bytes());
+    code[5..7].copy_from_slice(&[0x89, 0x05]);
+    code[7..11].copy_from_slice(&global_disp(&found, 11)?);
+    code[11..15].copy_from_slice(&[0xC5, 0xF9, 0x6E, 0xC0]);
+    Some(code)
+}
+
+/// `mov dword [rip+global], value` and `nop`s (as ruff-lab: no register
+/// changed, xmm0 keeps what it had).
+/// shortcut: that xmm0 is not read afterwards is ruff-lab's word, not
+/// checked here; a crash or odd settings with this on point here.
+fn small_cull_code(found: [u8; 16], value: f32) -> Option<[u8; 16]> {
+    let mut code = [0x90; 16];
+    code[0..2].copy_from_slice(&[0xC7, 0x05]);
+    code[2..6].copy_from_slice(&global_disp(&found, 10)?);
+    code[6..10].copy_from_slice(&value.to_le_bytes());
+    Some(code)
 }
 
 /// The rva of the one match of `pattern` in the image's executable sections.
@@ -358,6 +470,48 @@ mod tests {
         let mut code = vec![0xCCu8; SCALE_SPAN];
         assert!(!patch_scale(&mut code, 0.5));
         assert!(code.iter().all(|&b| b == 0xCC));
+    }
+
+    /// The rva the 4-byte displacement at `at` of an instruction ending at
+    /// `end` points to, with the code at rva 0x1000.
+    fn target(code: &[u8], at: usize, end: usize) -> i64 {
+        0x1000 + end as i64 + i64::from(i32::from_le_bytes(code[at..at + 4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn the_settings_overrides_store_to_the_same_global() {
+        for pattern in [LOD_SCALE, SMALL_CULL] {
+            let mut found: [u8; 16] = instance(pattern, 0).try_into().unwrap();
+            found[12..16].copy_from_slice(&0x1234_5678i32.to_le_bytes());
+            let global = target(&found, 12, 16);
+            let lod = lod_scale_code(found, 0.35).unwrap();
+            assert_eq!(lod[..7], [0xB8, 0x33, 0x33, 0xB3, 0x3E, 0x89, 0x05]);
+            assert_eq!(target(&lod, 7, 11), global);
+            assert_eq!(lod[11..], [0xC5, 0xF9, 0x6E, 0xC0, 0x90]);
+            let cull = small_cull_code(found, 2.5).unwrap();
+            assert_eq!(cull[..2], [0xC7, 0x05]);
+            assert_eq!(target(&cull, 2, 10), global);
+            assert_eq!(cull[6..10], 2.5f32.to_le_bytes());
+            assert!(cull[10..].iter().all(|&b| b == 0x90));
+        }
+        // A global the new displacement cannot reach is not written.
+        let mut far: [u8; 16] = instance(LOD_SCALE, 0).try_into().unwrap();
+        far[12..16].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(lod_scale_code(far, 0.5).is_none());
+    }
+
+    #[test]
+    fn the_settings_overrides_take_presets_and_bounded_numbers() {
+        assert_eq!(lod_scale("LOW"), Some(0.25));
+        assert_eq!(lod_scale("0.42"), Some(0.42));
+        assert_eq!(lod_scale("0.01"), None);
+        assert_eq!(lod_scale("1.5"), None);
+        assert_eq!(lod_scale("NaN"), None);
+        assert_eq!(small_cull("perf"), Some(3.0));
+        assert_eq!(small_cull("2.5"), Some(2.5));
+        assert_eq!(small_cull("20"), None);
+        assert_eq!(parse_pattern(LOD_SCALE).len(), 16);
+        assert_eq!(parse_pattern(SMALL_CULL).len(), 16);
     }
 
     #[test]
