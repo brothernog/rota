@@ -256,6 +256,8 @@ struct BakeSources {
     /// Of them: with their host texture made from that view and nothing
     /// waiting.
     ready: u32,
+    /// Of those, placed textures with only part of their memory mapped.
+    partly: u32,
     /// Waiting in the queue of textures picked by index.
     queued: Vec<u32>,
     /// Of them: not due yet, held back for room, looked at with their
@@ -2300,8 +2302,9 @@ impl State {
         let missing = (sources.queued.len() + sources.unmade.len()) as u64;
         // Bake draws; of them sampling something not on the card; of those,
         // not ours; sources waiting in the queue; made stale; ours; the
-        // waiting ones by why ([`BakeSources::why`]); runs of `full`.
-        static TOTALS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+        // waiting ones by why ([`BakeSources::why`]); runs of `full`; draws
+        // with a source on the card only in part, and such sources.
+        static TOTALS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
         static LINES: AtomicU64 = AtomicU64::new(0);
         static SAID_MS: AtomicU64 = AtomicU64::new(0);
         let [not_due, held, unmapped, due] = sources.why.map(u64::from);
@@ -2317,11 +2320,13 @@ impl State {
             unmapped,
             due,
             u64::from(ran),
+            u64::from(sources.partly > 0),
+            u64::from(sources.partly),
         ]) {
             total.fetch_add(now, Ordering::Relaxed);
         }
         let frame = crate::frame::current();
-        if missing > 0 && LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+        if (missing > 0 || sources.partly > 0) && LINES.fetch_add(1, Ordering::Relaxed) < 64 {
             let pixel = p.stages.iter().find(|s| s.shader.stage == "pixel").map_or("", |s| s.shader.hash.as_str());
             tracing::warn!(
                 frame,
@@ -2331,6 +2336,7 @@ impl State {
                 records_read = sources.records.1,
                 textures = sources.textures.len(),
                 on_the_card = sources.ready,
+                of_them_in_part = sources.partly,
                 waiting = sources.queued.len(),
                 not_due,
                 held_for_room = held,
@@ -2338,7 +2344,7 @@ impl State {
                 due,
                 made_stale = sources.unmade.len(),
                 the_host_s_own = sources.other,
-                "a skin-bake draw samples textures that are not on the card (VICTORY_BAKE_SOURCES)"
+                "a skin-bake draw samples textures that are not (all) on the card (VICTORY_BAKE_SOURCES)"
             );
         }
         let now = crate::host::now_ms();
@@ -2346,7 +2352,7 @@ impl State {
         if now.saturating_sub(said) >= 1000
             && SAID_MS.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
-            let [draws, short, short_not_ours, waited, stale, ours, not_due, held, unmapped, due, runs] =
+            let [draws, short, short_not_ours, waited, stale, ours, not_due, held, unmapped, due, runs, in_part, parts] =
                 TOTALS.each_ref().map(|t| t.load(Ordering::Relaxed));
             tracing::info!(
                 frame,
@@ -2361,6 +2367,8 @@ impl State {
                 due,
                 made_stale = stale,
                 full_runs = runs,
+                draws_with_a_source_in_part = in_part,
+                sources_in_part = parts,
                 "skin-bake draws and their own textures, so far (VICTORY_BAKE_SOURCES)"
             );
         }
@@ -2416,6 +2424,15 @@ impl State {
             }
             if host.texture_slot_made_from(index, handle) {
                 sources.ready += 1;
+                // On the card, but with only part of its memory there now.
+                if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle) {
+                    let first = crate::resource::first_mip(&desc);
+                    let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                    let at = (u64::from(desc[10]) | u64::from(desc[11]) << 32) as *const u8;
+                    if crate::texture::mapped_bytes(at, len as usize) < len {
+                        sources.partly += 1;
+                    }
+                }
             } else if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle)
                 && crate::texture::mapped_bytes(
                     (u64::from(desc[10]) | u64::from(desc[11]) << 32) as *const u8,
