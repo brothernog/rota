@@ -374,6 +374,52 @@ fn nvidia_lds_masked_add() {
     });
 }
 
+/// `VICTORY_WAVE_PAIRS_LDS=fence`: a one-wave group's LDS accesses keep their order by a fence,
+/// with no group barrier; by default each gets a barrier.
+#[test]
+fn paired_lds_fence_writes_no_barrier() {
+    const TEST: &str = "WAVE64_LDS_FENCE_TEST";
+    let translate = || {
+        let mut body = vec![
+            vop2(0x1a, 1, k(3), 0),
+            vop2(0x25, 2, k(1), 0),
+            vop2(0x25, 3, k(64), 0),
+            0xd838_0100, 0x0003_0201,
+            vop2(0x1d, 4, k(32), 0),
+            vop2(0x1a, 4, k(3), 4),
+            0xd8dc_0001, 0x0700_0004,
+        ];
+        body.extend(stores([7, 8, 2, 3]));
+        let mut native = native(&body);
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= 1 << 15;
+        }
+        let p = crate::spill::build(&native).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::dxbc::Container::parse(&bytes).unwrap();
+        let old = lower::TEST_HOST_WAVE.replace(Some(32));
+        lower::take_paired_counts();
+        let r = crate::emit::paired(&c, &native, &p).map(|(_, wave)| wave);
+        lower::TEST_HOST_WAVE.set(old);
+        assert!(matches!(r, Ok(Some(32))), "{r:?}");
+        lower::take_paired_counts()[0]
+    };
+    if std::env::var_os(TEST).is_some() {
+        assert_eq!(translate(), 0);
+        return;
+    }
+    if std::env::var_os("VICTORY_WAVE_PAIRS_LDS").is_none() {
+        assert!(translate() > 0);
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["paired_lds_fence_writes_no_barrier", "--nocapture"])
+        .env(TEST, "1")
+        .env("VICTORY_WAVE_PAIRS_LDS", "fence")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn paired_lds_takes_order_free_atomics() {
     assert!(lower::supports_paired_lds("ds_add_u32"));
@@ -768,7 +814,9 @@ fn paired_fp32_takes_the_water_sums() {
             r
         };
         let one = Some(0x3FF0_0000);
+        lower::take_paired_counts();
         assert!(matches!(translate(water_sums(false, one)), Ok(Some(32))));
+        assert!(lower::take_paired_counts()[1] > 0, "the sums are replayed");
         // -1.0 and 0.0 count too
         assert!(matches!(
             translate(water_sums(false, Some(0xBFF0_0000))),
@@ -804,6 +852,33 @@ fn paired_fp32_takes_the_water_sums() {
         .env("VICTORY_WAVE_PAIRS_FP32", "non-ieee-rne-ftz")
         // (the default passes, fast math among them: the paired program is written without)
         .env_remove("VICTORY_SHADER_OPT")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// `VICTORY_WAVE_PAIRS_FP32=loose`: the same sums as the host's wave operations, nothing
+/// replayed.
+#[test]
+fn paired_fp32_loose_takes_the_water_sums_unreplayed() {
+    const TEST: &str = "WAVE64_FP32_LOOSE_TEST";
+    if std::env::var_os(TEST).is_some() {
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::dxbc::Container::parse(&bytes).unwrap();
+        let program = water_sums(false, Some(0x3FF0_0000));
+        let p = crate::spill::build(&program).unwrap();
+        let old = lower::TEST_HOST_WAVE.replace(Some(32));
+        lower::take_paired_counts();
+        let r = crate::emit::paired(&c, &program, &p).map(|(_, wave)| wave);
+        lower::TEST_HOST_WAVE.set(old);
+        assert!(matches!(r, Ok(Some(32))), "{r:?}");
+        assert_eq!(lower::take_paired_counts()[1], 0);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["paired_fp32_loose_takes_the_water_sums_unreplayed", "--nocapture"])
+        .env(TEST, "1")
+        .env("VICTORY_WAVE_PAIRS_FP32", "loose")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

@@ -37,6 +37,16 @@ fn paired_rmw(name: &str) -> Option<Rmw> {
     })
 }
 
+/// `VICTORY_WAVE_PAIRS_LDS=fence`: in a paired program whose group is one console wave (one
+/// host wave), the LDS accesses' order between the threads kept by a shared-memory fence alone,
+/// not a group barrier each. Every branch of a paired program is the whole wave's, so the host
+/// wave stays together and runs each access in step, as the console does; nothing makes the
+/// host keep it so. Off by default (a barrier each).
+fn lds_fence_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIRS_LDS").is_some_and(|v| v == "fence"))
+}
+
 impl<'a> Lower<'a> {
     pub(super) fn paired_lds(&mut self, inst: &Inst, address: V, guard: Option<V>, dwords: u32) -> Result<(), Why> {
         let Fields::Ds { dst, data, offset0, offset1, .. } = &inst.fields else {
@@ -187,7 +197,14 @@ impl<'a> Lower<'a> {
         if accesses_lds(inst) {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                self.group_sync(self.cur);
+                if self.halves.is_none() && lds_fence_only() {
+                    let c = self.cur;
+                    // a fence for the group's shared memory alone, no wait
+                    let (mode, void) = (self.s.m.i32(8), self.s.t.void);
+                    self.s.op(c, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                } else {
+                    self.group_sync(self.cur);
+                }
             }
             self.lds_last = Some(write);
         }
@@ -583,8 +600,20 @@ impl<'a> Lower<'a> {
             let r = self.join_half_sums(lo, hi);
             return Ok([r, r]);
         }
-        if matches!(op, Op::AddF | Op::MinF | Op::MaxF) {
-            return Err("a floating-point reduction without an exact paired tree");
+        // `VICTORY_WAVE_PAIRS_FP32=loose`: a float reduction as the host's wave operations over
+        // each half, joined (min and max as the console's; sums in another order, so their last
+        // bits may differ), not replayed in the console's order (`replay_paired_fp32`).
+        let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        if float {
+            if !std::env::var_os("VICTORY_WAVE_PAIRS_FP32").is_some_and(|m| m == "loose") {
+                return Err("a floating-point reduction without an exact paired tree");
+            }
+            let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+            let lo = self.host_wave_op(op, lo, true, None)?;
+            let hi = self.host_wave_op(op, hi, true, None)?;
+            let r = self.join_halves(op, lo, hi, true);
+            let r = self.as_int(r);
+            return Ok([r, r]);
         }
         let r = match prefix {
             Some(inclusive) => {

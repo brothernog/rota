@@ -556,6 +556,12 @@ const DEFAULT_WAVE_PAIRS_HASHES: [&str; 29] = [
     "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
 ];
 
+/// The shader hashes paired by default on 32-lane hosts ([`DEFAULT_WAVE_PAIRS_HASHES`]), as
+/// the logs name them: for diagnostics that look at those programs.
+pub fn default_wave_pairs() -> &'static [&'static str] {
+    &DEFAULT_WAVE_PAIRS_HASHES
+}
+
 /// Whether `input` is one of [`DEFAULT_WAVE_PAIRS_HASHES`].
 fn paired_by_default(input: &[u8]) -> bool {
     DEFAULT_WAVE_PAIRS_HASHES.contains(&log_hash(input).as_str())
@@ -618,11 +624,12 @@ pub fn emit(
     if listed && wave32_compute {
         let by_default = std::env::var_os("VICTORY_WAVE_PAIRS_ONLY").is_none() && paired_by_default(c.input);
         let was = PAIRED_BY_DEFAULT_HERE.replace(by_default);
+        lower::take_paired_counts();
         let tried = paired(c, native, p);
         PAIRED_BY_DEFAULT_HERE.set(was);
         match tried {
             Ok((shader, Some(32))) => {
-                eprintln!("WAVE64-PAIRS-ONLY {} translated with paired Wave64", log_hash(c.input));
+                eprintln!("WAVE64-PAIRS-ONLY {} translated with paired Wave64{}", log_hash(c.input), paired_costs(native, &shader));
                 return Ok(shader);
             }
             Ok((_, wave)) => eprintln!("WAVE64-PAIRS-ONLY {} unexpected wave {wave:?}; falling back", log_hash(c.input)),
@@ -649,6 +656,7 @@ pub fn emit(
             || lower::crosses_halves(p, st)
                 && (original.is_err() || lower::wave_local(p, st).is_err()))
     {
+        lower::take_paired_counts();
         let again = paired(c, native, p);
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             match &again {
@@ -657,6 +665,7 @@ pub fn emit(
             }
         }
         if let Ok((shader, Some(32))) = again {
+            eprintln!("WAVE64-PAIRS {} translated with paired Wave64 (VICTORY_WAVE_PAIRS=1){}", log_hash(c.input), paired_costs(native, &shader));
             return Ok(shader);
         }
     }
@@ -732,9 +741,13 @@ pub fn emit(
         for exact in [true, false] {
             if !exact {
                 if pairs_on {
+                    lower::take_paired_counts();
                     let again = paired(c, native, p);
                     report("paired Wave64", &again);
                     if done(&again) {
+                        if let Ok((shader, _)) = &again {
+                            eprintln!("WAVE64-PAIRS {} translated with paired Wave64 (VICTORY_WAVE_PAIRS=1){}", log_hash(c.input), paired_costs(native, shader));
+                        }
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -978,6 +991,18 @@ fn widen_from(
         }
         wide.extend(more);
     }
+}
+
+/// What a paired program costs, for its log line (numbers only): the console threads of its
+/// group (the host's group has half as many), the group barriers written, the float operations
+/// replayed in the console's rounding, and the size of its DXIL.
+fn paired_costs(native: &NativeProgram, shader: &HostShader) -> String {
+    let threads = match native.io {
+        crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+        _ => 0,
+    };
+    let [barriers, replayed] = lower::take_paired_counts();
+    format!(": {threads} console threads a group, {barriers} group barriers, {replayed} replayed FP32 steps, {} DXIL bytes", shader.dxil.len())
 }
 
 fn wave_pairs_on() -> bool {
