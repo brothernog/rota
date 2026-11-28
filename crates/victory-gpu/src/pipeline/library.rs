@@ -285,6 +285,17 @@ thread_local! {
     /// What the library's name for the pipeline this thread makes adds: its
     /// static samplers' places ([`with_static_samplers`]).
     static PLACES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Pipelines this thread asks for are only loaded from the library,
+    /// never made ([`load_only`]).
+    static LOAD_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on the pipelines this thread asks for are loaded from the
+/// library or refused, never made (`victory warm` asks which pipelines the
+/// library already holds: its names are their content, so a pipeline whose
+/// code and state did not change since it was stored is not made again).
+pub(crate) fn load_only(on: bool) {
+    LOAD_ONLY.set(on);
 }
 
 /// Pipelines made without the library because they have static samplers
@@ -620,12 +631,19 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let name = &named(name);
     let wide = HSTRING::from(name);
+    let load_only = LOAD_ONLY.get();
     if STATIC_SAMPLERS.get() {
+        if load_only {
+            return Err(windows::core::Error::empty());
+        }
         UNSTORED.fetch_add(1, Ordering::Relaxed);
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     }
     let Some(library) = library() else {
+        if load_only {
+            return Err(windows::core::Error::empty());
+        }
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -650,6 +668,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    if load_only {
+        return Err(refused);
+    }
     #[cfg(feature = "diagnostics")]
     let load_ms = began.elapsed().as_secs_f64() * 1e3;
     // This thread's processor time over the create: about the wall time when
@@ -952,6 +973,25 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    /// Load only: a pipeline the library does not give is refused, never
+    /// made (a miss, or one with static samplers kept from the library).
+    #[test]
+    fn load_only_never_makes() {
+        let made = std::cell::Cell::new(false);
+        let make = || {
+            made.set(true);
+            Err(windows::core::Error::empty())
+        };
+        load_only(true);
+        assert!(pipeline("a miss", |_, _| Err(windows::core::Error::empty()), make).is_err());
+        {
+            let _guard = with_static_samplers(super::super::samplers::Listed::New);
+            assert!(pipeline("with static samplers", |_, _| Err(windows::core::Error::empty()), make).is_err());
+        }
+        load_only(false);
+        assert!(!made.get(), "made while loading only");
     }
 
     /// One whose static samplers were all made first is looked up under a

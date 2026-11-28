@@ -137,6 +137,9 @@ enum Command {
         /// (With --these: through the runs' pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// (With --these: only loaded from the runs' pipeline library.)
+        #[arg(long, hide = true)]
+        ask: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -229,7 +232,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        Command::Warm { jobs, limit, again, used, these, store, ask } => {
+            warm::run(jobs, limit, again, used, these, store, ask)
+        }
         Command::Run {
             exe,
             unimplemented,
