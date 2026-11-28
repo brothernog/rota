@@ -237,6 +237,52 @@ impl Tally {
         }
         lines
     }
+
+    /// One line per pipeline whose name holds one of `hashes` (16-hex-digit shader hashes),
+    /// most time first, whether or not it made the top, and their sum: what given programs
+    /// cost in the window.
+    pub(crate) fn hash_lines(&self, hashes: &[&str], frames: u64, ticks_per_ms: f64) -> Vec<String> {
+        let frames_f = frames.max(1) as f64;
+        let ms = |ticks: u64| ticks as f64 / ticks_per_ms.max(1e-9) / frames_f;
+        let mut rows: Vec<(&str, Kind, Row)> = self
+            .rows
+            .iter()
+            .filter(|((name, _), _)| hashes.iter().any(|h| name.contains(h)))
+            .map(|((name, kind), row)| (&**name, *kind, *row))
+            .collect();
+        rows.sort_by(|a, b| b.2.ticks.cmp(&a.2.ticks).then_with(|| a.0.cmp(b.0)));
+        let sum: u64 = rows.iter().map(|r| r.2.ticks).sum();
+        let mut lines = vec![format!(
+            "GPU rank of the listed hashes: {} pipelines {:.3} ms/frame",
+            rows.len(),
+            ms(sum)
+        )];
+        for (name, kind, row) in rows {
+            lines.push(format!(
+                "GPU rank listed: {:7.3} ms/frame {:8} {:8.1} calls/frame {:7.4} ms/call {name}",
+                ms(row.ticks),
+                kind.word(),
+                row.calls as f64 / frames_f,
+                row.ticks as f64 / ticks_per_ms.max(1e-9) / row.calls.max(1) as f64,
+            ));
+        }
+        lines
+    }
+}
+
+/// The shader hashes whose pipelines get a line each in every window
+/// (`VICTORY_GPU_RANK_HASHES`: comma separated; `none`: no such lines; unset:
+/// the programs the translator pairs by default on 32-lane hosts).
+fn listed_hashes(raw: Option<&str>) -> Vec<String> {
+    match raw.map(str::trim) {
+        Some("none" | "0") => Vec::new(),
+        Some(list) if !list.is_empty() => list
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+        _ => victory_shader::emit::default_wave_pairs().iter().map(|h| (*h).to_owned()).collect(),
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -285,7 +331,12 @@ mod live {
         let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let (since, frames) = window.get_or_insert_with(|| (std::time::Instant::now(), 0));
         *frames += 1;
-        if since.elapsed() < std::time::Duration::from_secs(5) {
+        // `VICTORY_GPU_RANK_SECS`: the window (5 s unset).
+        static SECS: OnceLock<u64> = OnceLock::new();
+        let secs = *SECS.get_or_init(|| {
+            std::env::var("VICTORY_GPU_RANK_SECS").ok().and_then(|v| v.trim().parse().ok()).filter(|&s| s > 0).unwrap_or(5)
+        });
+        if since.elapsed() < std::time::Duration::from_secs(secs) {
             return;
         }
         let wall_ms = since.elapsed().as_secs_f64() * 1e3;
@@ -305,6 +356,14 @@ mod live {
         }
         for line in tally.lines(frames, wall_ms, frequency as f64 / 1e3, 20) {
             tracing::info!("{line}");
+        }
+        static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+        let hashes = HASHES.get_or_init(|| super::listed_hashes(std::env::var("VICTORY_GPU_RANK_HASHES").ok().as_deref()));
+        if !hashes.is_empty() {
+            let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+            for line in tally.hash_lines(&hashes, frames, frequency as f64 / 1e3) {
+                tracing::info!("{line}");
+            }
         }
     }
 
@@ -434,5 +493,26 @@ mod tests {
         assert!(lines[1].contains("1.5 calls/frame  2.0000 ms/call"), "{}", lines[1]);
         assert!(lines[1].ends_with("[mesh 0123, pixel 4567]"), "{}", lines[1]);
         assert!(lines[2].contains("dispatch"), "{}", lines[2]);
+    }
+
+    /// Listed hashes get a line each, outside the top too, and their sum.
+    #[test]
+    fn listed_hashes_get_their_own_lines() {
+        let mut tally = Tally::default();
+        let mut list = ListRank::default();
+        list.begin();
+        list.command(1, Kind::Dispatch, name("[compute 5dc3b25986622949]"), CAP);
+        list.command(2, Kind::Dispatch, name("[compute 89ab]"), CAP);
+        list.command(3, Kind::Dispatch, name("[compute 6f225b641c5b0708]"), CAP);
+        list.close_list();
+        list.harvest(&[1_000, 2_000, 3_000, 9_000, 10_000, 11_000], &mut tally);
+        let lines = tally.hash_lines(&["6f225b641c5b0708", "5dc3b25986622949", "ffff"], 2, 1_000.0);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("2 pipelines 1.000 ms/frame"), "{}", lines[0]);
+        assert!(lines[1].contains("0.500 ms/frame") && lines[1].ends_with("[compute 5dc3b25986622949]"), "{}", lines[1]);
+        assert!(lines[2].ends_with("[compute 6f225b641c5b0708]"), "{}", lines[2]);
+        assert_eq!(listed_hashes(Some("none")), Vec::<String>::new());
+        assert_eq!(listed_hashes(Some(" 5DC3B25986622949, ")), vec!["5dc3b25986622949".to_owned()]);
+        assert_eq!(listed_hashes(None).len(), 29);
     }
 }

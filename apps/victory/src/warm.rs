@@ -259,17 +259,30 @@ fn child(
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None, None) };
     let Some(out) = process.stdout.take() else { return (these.len(), None, None) };
+    let errors = process.stderr.take();
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let (mut made, mut library) = (0, None);
     std::thread::scope(|s| {
+        // The translator's lines about wave64 forms (`WAVE64-PAIRS-ONLY <hash> ...`) into the
+        // warm's log; the rest of what the process writes there is dropped (read to the end, so
+        // that it never waits on a full pipe).
+        if let Some(errors) = errors {
+            s.spawn(move || {
+                for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                    if line.starts_with("WAVE64-") {
+                        println!("{line}");
+                    }
+                }
+            });
+        }
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));

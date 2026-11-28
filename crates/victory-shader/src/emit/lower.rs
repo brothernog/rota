@@ -1265,6 +1265,24 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_paired_lanes`].
     static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`take_paired_counts`].
+    static PAIRED_COUNTS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// The paired form's costs in the last program lowered on this thread, since the last call:
+/// group barriers written, and float operations replayed in the console's rounding (each a
+/// few dozen host operations). For the log line of a paired program.
+pub(super) fn take_paired_counts() -> [u32; 2] {
+    PAIRED_COUNTS.replace([0; 2])
+}
+
+/// Counts one of [`take_paired_counts`]'s (`n`: 0 barriers, 1 replayed operations).
+pub(super) fn count_paired(n: usize) {
+    PAIRED_COUNTS.with(|c| {
+        let mut v = c.get();
+        v[n] += 1;
+        c.set(v);
+    });
 }
 
 // Paired Wave64 lowering adapted from PiloteCode #854 and darkworldhm 840243e2.
@@ -4562,6 +4580,9 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.met(block);
+        if self.twin.is_some() {
+            count_paired(0);
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);

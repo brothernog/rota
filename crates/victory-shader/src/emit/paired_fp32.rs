@@ -257,6 +257,10 @@ impl Lower<'_> {
         // The mode is confirmed by `VICTORY_WAVE_PAIRS_FP32=non-ieee-rne-ftz`, or, unset, for the
         // programs paired by default (their MODE writes were checked: see `mode_change_touches_fp32`).
         let mode = std::env::var_os("VICTORY_WAVE_PAIRS_FP32");
+        // `loose`: the host's own wave operations instead (`Lower::paired_shape`).
+        if mode.as_ref().is_some_and(|m| m == "loose") {
+            return Ok(false);
+        }
         let confirmed = match &mode {
             Some(mode) => mode == "non-ieee-rne-ftz",
             None => super::super::paired_by_default_here(),
@@ -333,6 +337,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn paired_fp32_op(&mut self, name: &str, a: V, b: V) -> V {
+        count_paired(1);
         let c = self.cur;
         let (a, b) = (self.flush_fp32(a), self.flush_fp32(b));
         let abs = self.s.m.i32(0x7fff_ffff);
