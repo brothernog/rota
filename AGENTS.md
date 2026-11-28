@@ -11,6 +11,26 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. The short version of the rules:
 - No GPL-2.0-only code, nothing from repositories without a licence.
 - Commits in English, no AI attribution lines. A pull request body ends with `AI-assisted.`
 
+## Set up a user's copy
+
+The layer is built and run on the user's own PC, usually by the user's own agent. This repository
+never chooses, ships or fetches the title, so the agent works the same way:
+
+- **Ask the user where their own copy is.** Do not search drives for game files or executables,
+  do not download anything that belongs to a game, and do not guess a path.
+- Put that path only in `victory.toml` (`game_dir`, copied from `victory.example.toml`), which git
+  ignores. A path from the user's machine never goes into a tracked file, a commit, an issue or a
+  pull request.
+- Keep `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` outside the source tree. The layer refuses to
+  write title-derived data below `.victory-root`, and `cargo xtask policy` fails when game files
+  enter the tree. Do not work around either check.
+- The launcher's `Change…` (the executable) and `Folder…` (a vendor DLL) buttons are for people
+  without an agent. They follow the same rules: the choice is saved in `victory.toml` or
+  `%LOCALAPPDATA%\ROTA\launcher.json`, never in the repository.
+- The title stays offline: `net.rs` lets it reach loopback only.
+- Order of the first start: build, `shaders`, a first run (it books the pipelines), `warm --used`,
+  then the run. The README's "Build and run" has the commands, and `rota.cmd` does them for you.
+
 ## Check a change (no game needed)
 
 ```powershell

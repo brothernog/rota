@@ -106,7 +106,8 @@ Inherited from the forks it starts from, and kept on:
 ## Build and run
 
 You need Windows 10 or 11, a Direct3D 12 card, and Rust (the version is pinned in
-`rust-toolchain.toml`).
+`rust-toolchain.toml`). If an AI agent sets this up for you, point it at
+[AGENTS.md](AGENTS.md): it asks you where your copy is and keeps that path out of the repository.
 
 ```powershell
 copy victory.example.toml victory.toml      # then point game_dir at your own copy
