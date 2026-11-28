@@ -2205,21 +2205,30 @@ fn joined_over(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_into(at, title, held, &mut runs);
+    runs
+}
+
+/// [`word_runs`] into `runs`, which is emptied first (one vector for every
+/// page of a refresh).
+fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
+        unsafe { word_runs_avx2(title, held, runs) };
+        return;
     }
-    dword_runs(at, title, held, 0)
+    runs.extend(dword_runs(at, title, held, 0));
 }
 
 /// # Safety
-/// AVX2, and two slices of one length, whole words.
+/// AVX2, and two slices of one length, whole words; `runs` empty.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_avx2(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -2255,7 +2264,6 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -2352,7 +2360,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, joined_over, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, dword_runs, joined_over, put_changed, word_runs, word_runs_into};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -2545,6 +2553,12 @@ mod merge_tests {
                 }
             }
             assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
+            // Into a vector a page before left full, aligned or not.
+            for at in [0x1000, 0x1003] {
+                let mut runs = vec![(1, 2); 3];
+                word_runs_into(at, &now, &was, &mut runs);
+                assert_eq!(runs, dword_runs(at, &now, &was, 0), "round {round}");
+            }
             assert_eq!(joined_over(&word_runs(0x1000, &now, &was), 32), dword_runs(0x1000, &now, &was, 32), "round {round}");
             assert_eq!(joined_over(&dword_runs(0x1003, &now, &was, 0), 32), dword_runs(0x1003, &now, &was, 32), "round {round}");
         }
@@ -3522,15 +3536,26 @@ impl Shadow {
     /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
     /// not current there any more.
     fn changed(&self, from: usize, to: usize) {
-        if !keeps() || from >= to {
+        self.changed_runs_kept(std::iter::once((from, to)));
+    }
+
+    /// [`Shadow::changed`] of each of `runs`, under one look at the lock.
+    fn changed_runs_kept(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        if !keeps() {
+            return;
+        }
+        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
             return;
         }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if kept.0.is_empty() {
             return;
         }
-        for piece in self.pieces(from, to) {
-            kept.0[piece] = false;
+        for (from, to) in runs {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
         }
     }
 
@@ -4201,6 +4226,8 @@ impl Shadow {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// A page's runs, the same vector for every page.
+            static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4210,7 +4237,9 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
+        // [`SEND`]'s counts, told once.
+        let mut sent = [0u64; 4];
+        TITLE.with_borrow_mut(|title| RUNS.with_borrow_mut(|runs| {
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
@@ -4225,24 +4254,35 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 // The wide compare (VIctory-NVIDIA a296b05, GPL-3.0).
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                if whole {
+                    runs.clear();
+                    runs.push((0, n));
+                } else {
+                    word_runs_into(at, held, title, runs);
                 }
+                for &(a, len) in runs.iter() {
+                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                }
+                // After the bytes are in, as `copy` does.
+                self.changed_runs_kept(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                sent[0] += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    sent[1] += n as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                sent[2] += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                sent[3] += runs.len() as u64;
                 at += n;
             }
-        });
+        }));
+        for (count, n) in SEND.iter().zip(sent) {
+            if n > 0 {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         to - from
     }
 
