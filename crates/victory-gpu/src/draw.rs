@@ -3149,6 +3149,15 @@ impl State {
         if crate::pipeline::skips_water_light(self.pipeline as This) {
             return;
         }
+        // The ray-tracing structure builder, off unless asked for: left out
+        // on purpose, so not a dispatch dropped for want of a pipeline (it was
+        // most of the overlay's "No pipeline" count, ~350 a frame in the world).
+        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_wanted() {
+            #[cfg(feature = "diagnostics")]
+            crate::framelog::count(crate::framelog::K::DroppedRtOff, 1);
+            once!("the ray-tracing structure builder's dispatches are left out (VICTORY_BVH_BUILDER=1 runs them)");
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
