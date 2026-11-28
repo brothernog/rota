@@ -4699,6 +4699,7 @@ fn magenta() -> Option<&'static ID3D12Resource> {
                     )
                     .ok()?;
                 let texture = texture?;
+                crate::pcmem::committed(&heap, &texture);
                 texture.Map(0, None, None).ok()?;
                 let texel = [255u8, 0, 255, 255];
                 texture.WriteToSubresource(0, None, texel.as_ptr().cast(), 4, 4).ok()?;

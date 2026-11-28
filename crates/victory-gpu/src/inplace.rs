@@ -235,13 +235,15 @@ pub(crate) enum From {
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
-    unsafe {
+    let opened: ID3D12Heap = unsafe {
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
             From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
-    }
+    }?;
+    crate::pcmem::title(&opened);
+    Ok(opened)
 }
 
 fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
@@ -724,7 +726,7 @@ impl Rig {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), state, None, &mut buffer)?
         };
-        buffer.ok_or_else(windows::core::Error::empty)
+        buffer.inspect(|b| crate::pcmem::committed(&heap, b)).ok_or_else(windows::core::Error::empty)
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
@@ -1107,6 +1109,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             &mut buffer,
         );
         if let (Ok(()), Some(buffer)) = (made, buffer) {
+            crate::pcmem::committed(&heap, &buffer);
             let speed = rig.copy_ms(&buffer, bytes as u64).ok();
             p.lines.push(format!("cost, for comparison: the card copies {mb} MB out of a shared buffer of today's kind in {} ms", ms(speed)));
         }

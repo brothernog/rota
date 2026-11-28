@@ -106,6 +106,16 @@ struct Stats {
     gpu_name: String,
     /// The switches menu's switches on now, a bit each (`crate::ab::menu_bits`; none without the menu).
     menu_bits: Option<u32>,
+    /// What of ours lies in PC memory, by kind (`crate::pcmem`), in GB.
+    pc: [f64; crate::pcmem::KINDS],
+}
+
+impl Stats {
+    /// Ours in PC memory, and what the system counts there beyond it (GB).
+    fn pc_ours_and_rest(&self) -> (f64, Option<f64>) {
+        let ours = self.pc.iter().sum::<f64>();
+        (ours, self.vram.map(|v| v[3] - ours))
+    }
 }
 
 /// Starts the overlay thread for the game window `hwnd` (the first call only).
@@ -262,19 +272,22 @@ fn sample(cpu: &mut Cpu, gpu: Option<&Gpu3d>, adapter: Option<&IDXGIAdapter3>, n
         menu_bits: crate::ab::menu().then(crate::ab::menu_bits),
         #[cfg(not(all(windows, feature = "diagnostics")))]
         menu_bits: None,
+        pc: crate::pcmem::totals().map(|b| b as f64 / GB),
     }
 }
 
 const CSV_HEADER: &str = "t_s,fps,ms,preparing_ms,copy_ms,copy_mb,texture_ms,texture_mb,gpu_wait_ms,back_ms,back_mb,\
 draws,dropped,pipelines_making,textures_waiting,textures_up_mb,cpu_pct,gpu_pct,ram_process_gb,commit_gb,\
-ram_used_gb,ram_total_gb,vram_budget_gb,vram_used_gb,shared_budget_gb,shared_used_gb,menu_bits";
+ram_used_gb,ram_total_gb,vram_budget_gb,vram_used_gb,shared_budget_gb,shared_used_gb,menu_bits,pc_upload_gb,pc_readback_gb,pc_custom_l0_gb,pc_title_gb,pc_other_gb,pc_ours_gb,pc_unaccounted_gb";
 
 /// One CSV row: numbers only (empty where the system gave none).
 fn csv_row(t: f64, s: &Stats) -> String {
     let f = &s.frame;
     let v = s.vram.map_or([String::new(), String::new(), String::new(), String::new()], |v| v.map(|x| format!("{x:.3}")));
+    let (ours, rest) = s.pc_ours_and_rest();
+    let p = s.pc;
     format!(
-        "{t:.1},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.0},{:.0},{},{},{},{:.0},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{}",
+        "{t:.1},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.0},{:.0},{},{},{},{:.0},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{ours:.3},{}",
         f.fps,
         f.ms,
         f.preparing,
@@ -300,8 +313,31 @@ fn csv_row(t: f64, s: &Stats) -> String {
         v[1],
         v[2],
         v[3],
-        s.menu_bits.map_or(String::new(), |b| b.to_string())
+        s.menu_bits.map_or(String::new(), |b| b.to_string()),
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        rest.map_or(String::new(), |r| format!("{r:.3}"))
     )
+}
+
+/// The census of PC memory in one log line.
+fn log_pc(s: &Stats) {
+    let (ours, rest) = s.pc_ours_and_rest();
+    let p = s.pc.map(|x| (x * 1000.0).round() / 1000.0);
+    tracing::info!(
+        upload_gb = p[0],
+        readback_gb = p[1],
+        custom_l0_gb = p[2],
+        title_gb = p[3],
+        other_gb = p[4],
+        ours_gb = (ours * 1000.0).round() / 1000.0,
+        shared_used_gb = s.vram.map(|v| (v[3] * 1000.0).round() / 1000.0),
+        unaccounted_gb = rest.map(|r| (r * 1000.0).round() / 1000.0),
+        "PC memory the card sees, ours by kind"
+    );
 }
 
 /// Whether a window of this process is in front.
@@ -626,6 +662,7 @@ fn run(game: HWND, adapter: Option<IDXGIAdapter3>) {
     let mut csv = open_csv();
     let started = *RUN_START.get_or_init(std::time::Instant::now);
     let mut written = 0u64;
+    let mut logged: Option<std::time::Instant> = None;
     let class = wide("VictoryOverlay");
     // SAFETY: window class and window made and used on this thread only.
     unsafe {
@@ -673,6 +710,10 @@ fn run(game: HWND, adapter: Option<IDXGIAdapter3>) {
         let mut refresh = |cpu: &mut Cpu| {
             let mut stats = sample(cpu, gpu.as_ref(), adapter.as_ref(), &names);
             stats.t = started.elapsed().as_secs_f64();
+            if logged.is_none_or(|at| at.elapsed().as_secs() >= 10) {
+                logged = Some(std::time::Instant::now());
+                log_pc(&stats);
+            }
             let ticks = TICKS.load(Ordering::Relaxed);
             if ticks != written {
                 written = ticks;
@@ -749,8 +790,13 @@ mod tests {
         let row = csv_row(2.0, &s);
         assert_eq!(row.split(',').count(), CSV_HEADER.split(',').count());
         assert!(row.starts_with("2.0,1.50,"), "{row}");
-        // No VRAM figures: empty cells, still numbers-only.
-        assert!(row.ends_with(",,,"), "{row}");
+        // No VRAM figures: empty cells, still numbers-only; the census after the menu bits.
+        assert!(row.contains(",,,,,"), "{row}");
+        assert!(row.ends_with(",0.000,"), "{row}");
+        // The census: ours is the sum of the kinds, the rest is the system's figure beyond it.
+        let s = Stats { vram: Some([7.0, 5.0, 8.0, 5.5]), pc: [1.0, 0.5, 2.0, 0.25, 0.0], ..Stats::default() };
+        let row = csv_row(2.0, &s);
+        assert!(row.ends_with(",1.000,0.500,2.000,0.250,0.000,3.750,1.750"), "{row}");
     }
 
     #[test]
