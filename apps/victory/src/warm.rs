@@ -95,7 +95,10 @@ pub fn run(
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    // Few to make: spread them over every process, not one batch in one.
+    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE.min(all.len().div_ceil(jobs)).max(1)).collect();
+    // A progress line about every 2% (every one when few), for the panel.
+    let step = (all.len() / 50).clamp(1, 1000);
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     // (Read back by the runs: these are made beside the others, not before.)
@@ -115,7 +118,7 @@ pub fn run(
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count.is_multiple_of(1000) {
+                            if count.is_multiple_of(step) {
                                 println!("{count} of {}, {:.0} s", all.len(), began_making.elapsed().as_secs_f64());
                             }
                         });
@@ -202,9 +205,11 @@ pub fn run(
 /// at, or did not get to, counts as not held: the first pass makes it alone.
 fn held(these: &[usize], jobs: usize) -> HashSet<usize> {
     let began = Instant::now();
+    println!("asking the runs' pipeline library about {} pipelines", these.len());
     let chunks: Vec<&[usize]> = these.chunks(ASKED_AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let held = Mutex::new(HashSet::new());
+    let asked = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
@@ -214,6 +219,8 @@ fn held(these: &[usize], jobs: usize) -> HashSet<usize> {
                             lock(&held).insert(n);
                         }
                     });
+                    let count = asked.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                    println!("asked {count} of {}, {:.0} s", these.len(), began.elapsed().as_secs_f64());
                 }
             });
         }

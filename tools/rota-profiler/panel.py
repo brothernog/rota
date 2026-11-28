@@ -292,7 +292,8 @@ def run_ui(path_arg):
     root.mainloop()
 
 
-STEPS = {"shaders": "Translating shaders", "make": "Making pipelines (driver)", "library": "Pipelines into the library"}
+STEPS = {"shaders": "Translating shaders", "ask": "Asking the library what it holds",
+         "make": "Making pipelines (driver)", "library": "Pipelines into the library"}
 FIRST_TIME = ("First time: no pipeline list yet. The first run will look rough "
               "(black screen, pipelines being made); close it and preparing runs again.")
 # Formats come from apps/victory/src/warm.rs and translate.rs (precompile).
@@ -303,6 +304,8 @@ RE_LIB = re.compile(r"^(\d+) pipelines into the runs' pipeline library")
 RE_LIB_END = re.compile(r"^(\d+) through the library in (\d+) s")
 RE_SH = re.compile(r"^(\d+) shaders in the cache, (\d+) s$")
 RE_SH_END = re.compile(r"^(\d+) shaders in the cache, \d+ do not translate, (\d+) s")
+RE_ASK = re.compile(r"^asking the runs' pipeline library about (\d+) pipelines")
+RE_ASKED = re.compile(r"^asked (\d+) of (\d+), (\d+) s$")
 
 
 class Prep:
@@ -328,6 +331,17 @@ class Prep:
         m = RE_LIB.match(line)
         if m:
             self._start("library", int(m[1]))
+            return
+        m = RE_ASK.match(line)
+        if m:
+            self._start("ask", int(m[1]))
+            return
+        m = RE_ASKED.match(line)
+        if m:
+            if self.step != "ask":
+                self._start("ask", None)
+            self.done, self.total, self.secs = int(m[1]), int(m[2]), float(m[3])
+            self.stamp = time.time()
             return
         for rx, step, end, fin in ((RE_OF, None, False, False), (RE_MADE, "make", True, False),
                                    (RE_LIB_END, "library", True, True), (RE_SH, "shaders", False, False),
@@ -379,6 +393,13 @@ def selftest_prepare():
     p.feed("5064 through the library in 52 s: 1 loaded, 2 made and stored, 3 with static samplers made only; 0 ended their process")
     assert (p.done, p.total, p.step_done, p.finished) == (5064, 5064, True, True)
     p = Prep()
+    p.feed("asking the runs' pipeline library about 5248 pipelines")
+    assert (p.step, p.done, p.total) == ("ask", 0, 5248)
+    p.feed("asked 2000 of 5248, 60 s")
+    assert (p.step, p.done, p.total) == ("ask", 2000, 5248)
+    p.feed("88593 pipelines known, 5214 made before (x, y), 0 bad; 34 to make, 10 processes")
+    assert (p.step, p.done, p.total) == ("make", 0, 34)
+    p = Prep()
     p.feed("0 pipelines known, 0 made before (x, y), 0 bad; 0 to make, 4 processes")
     assert p.first_time and p.total == 0
     p = Prep()
@@ -416,7 +437,7 @@ def run_prepare(path):
     pill = c.create_text(W - pad, 34, text="PREPARING", anchor="ne", fill=CYAN, font=font(9, True))
     pct = c.create_text(W - pad, 50, text="", anchor="ne", fill=WHITE, font=font(26, True, "Segoe UI Semibold"))
     # step chips
-    chips = [("make", "Driver pipelines"), ("library", "Pipeline library"), ("shaders", "Shaders")]
+    chips = [("ask", "Library check"), ("make", "Driver pipelines"), ("library", "Pipeline library"), ("shaders", "Shaders")]
     chip_ids = {}
     x = pad
     for key, label in chips:
@@ -444,7 +465,7 @@ def run_prepare(path):
     c.create_text(W - pad, H - 14, text="github.com/brothernog/rota", anchor="e", fill=DIMMER, font=font(8))
 
     p, tail, st = Prep(), Tail(path), {"quiet": time.time(), "read": 0.0}
-    order = ["make", "library"]
+    order = ["ask", "make", "library"]
 
     def tick():
         try:
