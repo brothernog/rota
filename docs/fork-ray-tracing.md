@@ -161,6 +161,11 @@ fork's constant.
 
 It is off while the builder runs.
 
+On an RTX 3050 (replay of a 1280x720 resolve) the passes cost about 0.75 ms a frame:
+gathering the points 0.58, raising the light 0.12, the rest 0.05. Shadowed outdoor
+walls, black without it, read again; at `1` it may look a little bright, and
+`VICTORY_AMBIENT=0.7` is a lighter dose.
+
 ## Where to look
 
 - `crates/victory-shader/src/bvh.rs`: the reference for the node test.
