@@ -42,6 +42,10 @@ pub(crate) const TUNED: &[(&str, &str)] = &[
     // so `warm --used` again after turning them off or on).
     ("VICTORY_COMPUTE_LOD", "1"),
     ("VICTORY_WAVE_LDS_LOOSE", "1"),
+    // A skin bake's own textures go up before it draws, with the card full
+    // and when they lie in a reused pool piece not written yet: a cutscene
+    // face came out blotched in about half the runs; the same fps at sea.
+    ("VICTORY_BAKE_SOURCES", "full"),
 ];
 
 /// The tuned settings that `is_set` says the user left unset, or none with
