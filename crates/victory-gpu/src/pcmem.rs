@@ -13,6 +13,10 @@
 //! ([`sites`]): the caller of `Host::upload_buffer` and the like
 //! (`#[track_caller]`), or the creation itself.
 //!
+//! The card's own memory is counted the same way under [`Kind::Card`], in
+//! no PC total: heaps, and committed resources named (`host::name`) or made
+//! by the card-buffer makers ([`made`]), against the system's figure for it.
+//!
 //! Atomics only: a few adds per creation, nothing per frame.
 
 use std::ffi::c_void;
@@ -33,13 +37,16 @@ pub(crate) enum Kind {
     Title,
     /// Any other PC-memory heap.
     Other,
+    /// The card's own memory (default, custom in its pool, GPU upload):
+    /// counted apart, in no PC total.
+    Card,
 }
 
-/// The number of kinds; the overlay's columns follow [`Kind`]'s order.
+/// The number of PC kinds; the overlay's columns follow [`Kind`]'s order.
 pub(crate) const KINDS: usize = 5;
-const ALL: [Kind; KINDS] = [Kind::Upload, Kind::Readback, Kind::CustomL0, Kind::Title, Kind::Other];
+const ALL: [Kind; KINDS + 1] = [Kind::Upload, Kind::Readback, Kind::CustomL0, Kind::Title, Kind::Other, Kind::Card];
 
-static BYTES: [AtomicI64; KINDS] = [const { AtomicI64::new(0) }; KINDS];
+static BYTES: [AtomicI64; KINDS + 1] = [const { AtomicI64::new(0) }; KINDS + 1];
 
 /// A line of code that asks for memory.
 pub(crate) type Site = &'static Location<'static>;
@@ -61,9 +68,14 @@ fn add(kind: Kind, bytes: i64, row: usize) {
     SITE_COUNT[row].fetch_add(bytes.signum(), Ordering::Relaxed);
 }
 
-/// Bytes held now, by kind.
+/// Bytes held now, by PC kind.
 pub(crate) fn totals() -> [i64; KINDS] {
-    BYTES.each_ref().map(|b| b.load(Ordering::Relaxed))
+    std::array::from_fn(|i| BYTES[i].load(Ordering::Relaxed))
+}
+
+/// Bytes of the card's own memory counted now ([`Kind::Card`]).
+pub(crate) fn card_total() -> i64 {
+    BYTES[Kind::Card as usize].load(Ordering::Relaxed)
 }
 
 /// The row of `site` and `kind`, taken if new (the last row when all are).
@@ -94,7 +106,7 @@ pub(crate) fn sites() -> Vec<SiteRow> {
             }
             let key = if i == SITES - 1 { 0 } else { SITE_KEY[i].load(Ordering::Acquire) };
             // SAFETY: a key's address is that of a `'static` location ([`row`]).
-            let site = (key != 0).then(|| (unsafe { &*((key & !7) as *const Location<'static>) }, ALL[key & 7]));
+            let site = (key != 0).then(|| (unsafe { &*((key & !7) as *const Location<'static>) }, ALL[(key & 7).min(KINDS)]));
             Some((site, SITE_BYTES[i].load(Ordering::Relaxed), count))
         })
         .collect();
@@ -102,14 +114,28 @@ pub(crate) fn sites() -> Vec<SiteRow> {
     out
 }
 
-/// The kind of PC memory a heap of `props` is; `None`: card memory.
+/// The kind of memory a heap of `props` is.
 pub(crate) fn kind_of(props: &D3D12_HEAP_PROPERTIES) -> Option<Kind> {
     match props.Type {
         D3D12_HEAP_TYPE_UPLOAD => Some(Kind::Upload),
         D3D12_HEAP_TYPE_READBACK => Some(Kind::Readback),
         D3D12_HEAP_TYPE_CUSTOM if props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => Some(Kind::CustomL0),
-        D3D12_HEAP_TYPE_CUSTOM | D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => None,
+        D3D12_HEAP_TYPE_CUSTOM | D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Some(Kind::Card),
         _ => Some(Kind::Other),
+    }
+}
+
+/// Counts `made` under the caller's line if it is a committed resource in
+/// the card's own memory. PC memory is counted where it is made, under the
+/// line that asked for it ([`committed`]), so it is not counted again here.
+#[track_caller]
+pub(crate) fn made(made: &ID3D12Resource) {
+    let site = Location::caller();
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query of a live resource; a placed or reserved one
+    // answers with an error (its heap is counted, or it has none).
+    if unsafe { made.GetHeapProperties(Some(&mut props), None) }.is_ok() && kind_of(&props) == Some(Kind::Card) {
+        committed(&props, made, site);
     }
 }
 
@@ -135,7 +161,7 @@ pub(crate) fn committed(props: &D3D12_HEAP_PROPERTIES, made: &ID3D12Resource, si
     watch(made, kind, bytes, site);
 }
 
-/// Counts `made`, a heap we made, while it lives (nothing if in card memory).
+/// Counts `made`, a heap we made, while it lives.
 pub(crate) fn heap(made: &ID3D12Heap, site: Site) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { made.GetDesc() };
@@ -225,8 +251,8 @@ mod tests {
         assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN)), Some(Kind::Upload));
         assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_READBACK, D3D12_MEMORY_POOL_UNKNOWN)), Some(Kind::Readback));
         assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0)), Some(Kind::CustomL0));
-        assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1)), None);
-        assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN)), None);
+        assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1)), Some(Kind::Card));
+        assert_eq!(kind_of(&props(D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN)), Some(Kind::Card));
     }
 
     #[test]
