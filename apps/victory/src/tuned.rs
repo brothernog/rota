@@ -19,8 +19,11 @@ pub(crate) const TUNED: &[(&str, &str)] = &[
     ("VICTORY_UPSCALER", "6"),
     ("VICTORY_MEMORY_MAP", "0"),
     // Steps done on the card instead of waiting for flights: about +40%,
-    // with softer shadows (`VICTORY_CARD_STEPS=0` for the exact ones).
-    ("VICTORY_CARD_STEPS", "1"),
+    // with softer shadows (`VICTORY_CARD_STEPS=0` for the exact ones). Stage 2
+    // also takes the title's buffer copies, so a fill of the constant ring
+    // behind one no longer waits ~40 ms a frame for the flights: +6% at sea
+    // and +12% in the cell on an RTX 3050, the picture the same.
+    ("VICTORY_CARD_STEPS", "2"),
     // Small title buffers get a copy on the card too: about +33% more.
     ("VICTORY_CARD_ALL", "1"),
     ("VICTORY_DYNAMIC_SLOTS", "499999"),
