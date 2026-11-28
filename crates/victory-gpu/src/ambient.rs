@@ -193,7 +193,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 [RootSignature(RS)]
-// 32 threads a group, a whole 32-lane wave: 8x2 left half of each wave idle (0.98 -> 0.58 ms).
+// 32 threads a group, a whole 32-lane wave: 8x2 left half of each wave idle (0.99 -> 0.61 ms).
 [numthreads(16, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     if (at.x >= PX || at.y >= PY) return;
