@@ -4033,11 +4033,17 @@ fn late_line(frames: f64) {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
+                 taking them out of the CPU sides; runs copied of whole words up to 512 bytes {:.0}, up to 1 KB {:.0}, up to 4 KB \
+                 {:.0}, longer or not whole words {:.0} (those up to VICTORY_SEND_SHORT={} bytes go in scatters)",
                 t[0] / (1 << 20) as f64,
                 t[1],
                 t[2],
                 t[3] / 1000.0,
+                t[4],
+                t[5],
+                t[6],
+                t[7],
+                send::short_most(),
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();

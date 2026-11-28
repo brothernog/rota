@@ -27,12 +27,35 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
-/// Runs up to this many bytes go as pairs.
-const SHORT: usize = 256;
+/// Runs of whole words up to this many bytes go as pairs: 256, or
+/// `VICTORY_SEND_SHORT` (a multiple of 4 up to 4096) to try more. A run
+/// made pairs is no copy command, but twice its bytes go up; the frame-rate
+/// line counts the runs copied by size.
+pub(super) fn short_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_SEND_SHORT").ok().and_then(|v| v.parse::<usize>().ok());
+        asked.map_or(256, |n| n.clamp(4, 4096) / 4 * 4)
+    })
+}
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    len <= short_most() && at.is_multiple_of(4) && len.is_multiple_of(4)
+}
+
+/// The size class of a run copied ([`STATS`] 4 to 7): whole words up to
+/// 512 bytes, 1 KB, 4 KB, and the rest (longer, or not whole words).
+fn size_class(at: usize, len: usize) -> usize {
+    if !at.is_multiple_of(4) || !len.is_multiple_of(4) {
+        return 7;
+    }
+    match len {
+        0..=512 => 4,
+        513..=1024 => 5,
+        1025..=4096 => 6,
+        _ => 7,
+    }
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -179,8 +202,9 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
-/// microseconds of taking them out of the CPU sides.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// microseconds of taking them out of the CPU sides, and the runs copied by
+/// [`size_class`].
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
@@ -251,6 +275,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            STATS[size_class(a, b - a)].fetch_add(1, Ordering::Relaxed);
             runs.push((a, at, b - a));
             at += ((b - a) as u64).next_multiple_of(16);
         }
@@ -396,7 +421,14 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{TASK, pack};
+    use super::{TASK, pack, size_class};
+
+    #[test]
+    fn runs_copied_are_classed_by_size() {
+        assert_eq!([(0, 260), (8, 512), (4, 516), (0, 1024), (0, 4096), (0, 4100), (2, 300), (0, 302)].map(|(a, n)| size_class(a, n)), [
+            4, 4, 5, 5, 6, 7, 7, 7
+        ]);
+    }
 
     /// Every byte of every move once, in order, no copy over [`TASK`] and
     /// no piece of work over it but for a single copy.
