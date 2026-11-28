@@ -81,11 +81,11 @@ pub fn run(
         })
         .collect();
     wanted.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    wanted.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let held = if again { HashSet::new() } else { held(&wanted, jobs) };
-    let all: Vec<usize> = wanted.iter().copied().filter(|n| !held.contains(n)).collect();
+    let mut all: Vec<usize> = wanted.iter().copied().filter(|n| !held.contains(n)).collect();
+    all.truncate(limit.unwrap_or(usize::MAX));
     let began_making = Instant::now();
     let card = known::adapter().unwrap_or_else(|| "card not known".into());
     println!(
