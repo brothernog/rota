@@ -122,6 +122,42 @@ by a run with `VICTORY_PIPELINE_BOOK=1`. So the first run is cold (dropped draws
 picture), then warm, then run again. The warm-up's bookkeeping is kept per card, so after
 switching cards `warm --used` makes that card's pipelines on its own.
 
+### The launcher
+
+`rota.cmd` opens a small window that does the steps above for you: it translates the shaders if
+the cache is empty, runs `warm --used`, then starts the title with `--console series-s`
+(changeable). It says what each step is doing, with a progress bar and the time left, and writes
+each step's log to `local\logs`.
+
+It needs Python 3.10 or newer with tkinter (the [python.org](https://www.python.org/downloads/)
+installer includes it). It uses `target\diag\victory.exe`, else `target\release\victory.exe`,
+the `game_dir` of your `victory.toml`, and the largest `.exe` in it (`Change…` picks another).
+Its options (console profile, display mode, overlay, water light, DLSS, graphics card) are
+saved in `%LOCALAPPDATA%\ROTA\launcher.json`, and every step gets the same ones.
+
+DLSS stays greyed out unless the build has it, the card is an NVIDIA RTX, and NVIDIA's
+`nvngx_dlss.dll` is in the folder the option shows (`%LOCALAPPDATA%\ROTA\dlss` by default;
+`Folder…` changes it). The DLL is NVIDIA's, under NVIDIA's license: get it yourself, it is not
+part of this repository. `python -I launcher\rota.py --demo <a warm log>` shows the window
+replaying an old log without starting anything.
+
+#### What this build tests
+
+When you hand a build to testers, write `launcher\test-brief.md` (ignored by git; copy
+[`launcher/test-brief.example.md`](launcher/test-brief.example.md)). The launcher shows it in a
+tab of its own, and hides the tab when the file is missing. Keep it to a few lines:
+
+```markdown
+# Card steps, stage 2
+Testing: the title's buffer copies done on the card (VICTORY_CARD_STEPS=2)
+Look at: shadows and the water at sea
+Expected: about +5% fps, the same picture
+```
+
+`Key: value` lines become a two-column table, `# ` is the title, `- ` a list item. AI agents
+preparing a test build: write this file with what changed, what to look at, and what to expect,
+in that form, and delete it when the build has nothing to test.
+
 ### Choose a GPU
 
 To choose a GPU, list the available adapters and use the zero-based index of the one you want.

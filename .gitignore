@@ -13,6 +13,8 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+# The launcher's "what this build tests" brief, written per tester (template: launcher/test-brief.example.md)
+/launcher/test-brief.md
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
