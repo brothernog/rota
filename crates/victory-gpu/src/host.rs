@@ -1889,13 +1889,7 @@ fn timing() -> bool {
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
-/// A committed resource in the card's own memory is counted here under the
-/// caller's line (`crate::pcmem::made`).
-#[track_caller]
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    if let Ok(resource) = object.cast::<ID3D12Resource>() {
-        crate::pcmem::made(&resource);
-    }
     #[cfg(feature = "diagnostics")]
     if crate::book::on()
         && let Ok(resource) = object.cast::<ID3D12Resource>()

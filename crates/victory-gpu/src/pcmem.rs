@@ -14,8 +14,8 @@
 //! (`#[track_caller]`), or the creation itself.
 //!
 //! The card's own memory is counted the same way under [`Kind::Card`], in
-//! no PC total: heaps, and committed resources named (`host::name`) or made
-//! by the card-buffer makers ([`made`]), against the system's figure for it.
+//! no PC total: heaps, and the committed resources of the host-texture and
+//! card-buffer makers ([`made`]), against the system's figure for it.
 //!
 //! Atomics only: a few adds per creation, nothing per frame.
 
@@ -125,15 +125,17 @@ pub(crate) fn kind_of(props: &D3D12_HEAP_PROPERTIES) -> Option<Kind> {
     }
 }
 
-/// Counts `made` under the caller's line if it is a committed resource in
-/// the card's own memory. PC memory is counted where it is made, under the
-/// line that asked for it ([`committed`]), so it is not counted again here.
+/// Counts `made`, a committed resource, under the caller's line if it is in
+/// the card's own memory. Only for committed resources: a placed one
+/// answers with its heap's properties too, and its heap is counted
+/// ([`heap`]). PC memory is counted where it is made, under the line that
+/// asked for it ([`committed`]), so it is not counted again here.
 #[track_caller]
 pub(crate) fn made(made: &ID3D12Resource) {
     let site = Location::caller();
     let mut props = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a plain query of a live resource; a placed or reserved one
-    // answers with an error (its heap is counted, or it has none).
+    // SAFETY: a plain query of a live resource; a reserved one answers with
+    // an error (it has no heap).
     if unsafe { made.GetHeapProperties(Some(&mut props), None) }.is_ok() && kind_of(&props) == Some(Kind::Card) {
         committed(&props, made, site);
     }

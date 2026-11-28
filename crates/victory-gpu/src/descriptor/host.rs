@@ -345,6 +345,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     )
                     .ok()?;
                 let made = made?;
+                crate::pcmem::made(&made);
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
                     .ok()?;
