@@ -393,29 +393,65 @@ def run_prepare(path):
     import tkinter as tk
     from tkinter import font as tkfont
 
+    W, H = 760, 340
     root = tk.Tk()
-    root.geometry("720x300")
+    root.geometry("%dx%d" % (W, H))
+    root.resizable(False, False)
     root.configure(bg=BG)
     # the log's name is in the title: a launcher closes this window by it
     root.title("Rota — preparing — " + os.path.basename(path)[:50])
-    mono = lambda size, bold=False: tkfont.Font(family="Consolas", size=size, weight="bold" if bold else "normal")
-    tk.Label(root, text="ROTA", bg=BG, fg=WHITE, font=mono(11, True)).place(x=12, y=6)
-    step_l = tk.Label(root, text="waiting for the log...", bg=BG, fg=WHITE, font=mono(14, True), anchor="w")
-    step_l.place(x=12, y=34, width=696)
-    bar = tk.Canvas(root, bg=CARD, height=22, highlightthickness=0)
-    bar.place(x=12, y=72, width=696)
-    info = tk.Label(root, text="", bg=BG, fg=DIM, font=mono(10), anchor="w")
-    info.place(x=12, y=102, width=696)
-    note = tk.Label(root, text="", bg=BG, fg=YELLOW, font=mono(8), anchor="w", justify="left", wraplength=696)
-    note.place(x=12, y=126, width=696, height=30)
-    logbox = tk.Label(root, text="", bg=CARD, fg=DIMMER, font=mono(8), anchor="nw", justify="left")
-    logbox.place(x=12, y=160, width=696, height=128)
+    fams = set(tkfont.families())
 
-    p, tail, st = Prep(), Tail(path), {"quiet": time.time()}
+    def font(size, bold=False, family="Segoe UI"):
+        fam = family if family in fams else "Segoe UI"
+        return tkfont.Font(family=fam, size=size, weight="bold" if bold else "normal")
+
+    c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0)
+    c.pack(fill="both", expand=True)
+    pad = 28
+    # header: the name, big, with an accent stripe
+    c.create_rectangle(pad, 26, pad + 6, 74, fill=GREEN, width=0)
+    c.create_text(pad + 18, 22, text="ROTA", anchor="nw", fill=WHITE, font=font(30, True, "Segoe UI Black"))
+    c.create_text(pad + 20, 70, text="Redemption of Them All", anchor="nw", fill=DIM, font=font(9))
+    pill = c.create_text(W - pad, 34, text="PREPARING", anchor="ne", fill=CYAN, font=font(9, True))
+    pct = c.create_text(W - pad, 50, text="", anchor="ne", fill=WHITE, font=font(26, True, "Segoe UI Semibold"))
+    # step chips
+    chips = [("make", "Driver pipelines"), ("library", "Pipeline library"), ("shaders", "Shaders")]
+    chip_ids = {}
+    x = pad
+    for key, label in chips:
+        dot = c.create_oval(x, 108, x + 10, 118, fill=DIMMER, width=0)
+        txt = c.create_text(x + 16, 113, text=label, anchor="w", fill=DIMMER, font=font(9))
+        chip_ids[key] = (dot, txt)
+        x += 30 + len(label) * 7
+    step_t = c.create_text(pad, 140, text="waiting for the log...", anchor="nw", fill=WHITE, font=font(13, True))
+    # the bar: a rounded track, a fill and a moving sheen
+    by, bh, bw = 176, 14, W - 2 * pad
+
+    def rounded(x0, y0, x1, y1, color, tag):
+        r = (y1 - y0) / 2
+        if x1 - x0 < 2 * r:
+            x1 = x0 + 2 * r
+        c.create_oval(x0, y0, x0 + 2 * r, y1, fill=color, width=0, tags=tag)
+        c.create_oval(x1 - 2 * r, y0, x1, y1, fill=color, width=0, tags=tag)
+        c.create_rectangle(x0 + r, y0, x1 - r, y1, fill=color, width=0, tags=tag)
+
+    rounded(pad, by, pad + bw, by + bh, CARD, "track")
+    info = c.create_text(pad, by + bh + 14, text="", anchor="nw", fill=DIM, font=font(10))
+    note = c.create_text(pad, by + bh + 38, text="", anchor="nw", fill=YELLOW, font=font(9), width=bw)
+    c.create_rectangle(pad, 250, pad + bw, 312, fill=CARD, width=0)
+    logt = c.create_text(pad + 10, 255, text="", anchor="nw", fill=DIMMER, font=font(8, family="Consolas"))
+    c.create_text(W - pad, H - 14, text="github.com/brothernog/rota", anchor="e", fill=DIMMER, font=font(8))
+
+    p, tail, st = Prep(), Tail(path), {"quiet": time.time(), "read": 0.0}
+    order = ["make", "library"]
 
     def tick():
         try:
-            new = tail.read()
+            new = []
+            if time.time() - st["read"] >= 0.25:  # the log 4x a second, the bar 20x
+                st["read"] = time.time()
+                new = tail.read()
             for l in new:
                 p.feed(l)
             if new:
@@ -423,28 +459,54 @@ def run_prepare(path):
             now = time.time()
             ok = p.step_done
             col = GREEN if ok else CYAN
+            # chips: done green, current cyan, the rest dim; the shaders chip only for a shaders log
+            for key, (dot, txt) in chip_ids.items():
+                if p.step == "shaders":
+                    state = (GREEN if ok else CYAN) if key == "shaders" else BG
+                elif key == "shaders":
+                    state = BG
+                elif p.step in order and order.index(key) < order.index(p.step):
+                    state = GREEN
+                elif key == p.step:
+                    state = GREEN if ok else CYAN
+                else:
+                    state = DIMMER
+                c.itemconfigure(dot, fill=state)
+                c.itemconfigure(txt, fill=WHITE if state in (CYAN, GREEN) else state)
             if p.step:
-                step_l.configure(text=STEPS[p.step] + (" - done" if ok else ""), fg=GREEN if ok else WHITE)
+                c.itemconfigure(step_t, text=STEPS[p.step] + ("  ✓" if ok else ""), fill=GREEN if ok else WHITE)
+            if p.finished:
+                c.itemconfigure(pill, text="READY", fill=GREEN)
             frac = 1.0 if ok else (p.done / p.total if p.total else 0.0)
-            w = bar.winfo_width()
-            bar.delete("all")
+            c.delete("fill")
             if p.step and not ok and not p.total:  # no total (shaders): a sliding block
-                x = int(now * 120) % (w + 80) - 80
-                bar.create_rectangle(max(0, x), 0, min(w, x + 80), 22, fill=col, width=0)
-            else:
-                bar.create_rectangle(0, 0, int(w * frac), 22, fill=col, width=0)
+                x0 = pad + int(now * 160) % (bw + 120) - 120
+                x0 = max(pad, x0)
+                x1 = min(pad + bw, x0 + 120)
+                if x1 > x0 + bh:
+                    rounded(x0, by, x1, by + bh, col, "fill")
+                c.itemconfigure(pct, text="")
+            elif p.step:
+                fw = max(bh, int(bw * frac))
+                rounded(pad, by, pad + fw, by + bh, col, "fill")
+                if not ok and fw > 60:  # a soft sheen running along the fill
+                    sx = pad + int(now * 220) % fw
+                    c.create_rectangle(sx, by + 3, min(pad + fw - bh / 2, sx + 40), by + bh - 3,
+                                       fill=WHITE, stipple="gray25", width=0, tags="fill")
+                c.itemconfigure(pct, text="%d%%" % int(frac * 100))
             eta = p.eta(now)
             elapsed = p.secs if ok else p.secs + (now - p.stamp if p.step else 0)
             count = "%d of %d" % (p.done, p.total) if p.total else "%d" % p.done
-            info.configure(text="%s    elapsed %s    ETA %s" % (count, hms(elapsed), hms(eta) if eta is not None else "--") if p.step else "")
-            note.configure(text=FIRST_TIME if p.first_time else "")
-            logbox.configure(text="\n".join(p.lines))
+            c.itemconfigure(info, text="%s      elapsed %s      left %s" % (
+                count, hms(elapsed), hms(eta) if eta is not None else "--") if p.step else "")
+            c.itemconfigure(note, text=FIRST_TIME if p.first_time else "")
+            c.itemconfigure(logt, text="\n".join(l[:110] for l in p.lines[-4:]))
             if p.finished and now - st["quiet"] > 20:  # final line seen and the log went quiet
                 root.destroy()
                 return
         except Exception as e:  # keep the window alive on a file in flux
             print("panel: %s" % e, file=sys.stderr)
-        root.after(250, tick)
+        root.after(50, tick)
 
     tick()
     root.mainloop()
