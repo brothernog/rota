@@ -88,6 +88,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a texture's piece given back is cut again (`VICTORY_POOL_REUSE`;
+/// `0`, a test: never, and the blocks only grow).
+fn reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_REUSE").is_none_or(|v| v != "0"))
+}
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -563,6 +570,8 @@ struct Reclaim {
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
+    /// The texture, for [`REUSED`].
+    texture: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -601,10 +610,32 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             counted(gone.piece, gone.small, false);
-            lock(&TEXTURES).give(gone.piece, now());
+            if track_reused() {
+                lock(&REUSED).remove(&gone.texture);
+            }
+            // `VICTORY_POOL_REUSE=0` (a test): a texture's piece is never cut
+            // again, so no texture shows an earlier one's bytes.
+            if reuse() {
+                lock(&TEXTURES).give(gone.piece, now());
+            }
         }
         left
     }
+}
+
+/// Textures alive in a piece another texture had before ([`reused`]).
+static REUSED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether [`REUSED`] is kept (for `VICTORY_BAKE_SOURCES`).
+fn track_reused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_some())
+}
+
+/// Whether `texture` lies in a piece another texture had before: until its
+/// first upload it shows that one's bytes (a fresh block reads as zeros).
+pub(crate) fn reused(texture: &ID3D12Resource) -> bool {
+    track_reused() && lock(&REUSED).contains(&(texture.as_raw() as usize))
 }
 
 /// Textures made in the last second ([`fresh`]), and when.
@@ -629,7 +660,13 @@ fn made_now(texture: &ID3D12Resource) {
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+        texture: texture.as_raw() as usize,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -681,7 +718,6 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
@@ -713,6 +749,9 @@ pub(crate) unsafe fn texture(
             counted(piece, small, true);
             give_back_with(&made, piece, small);
             made_now(&made);
+            if again && track_reused() {
+                lock(&REUSED).insert(made.as_raw() as usize);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());

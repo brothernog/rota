@@ -185,6 +185,39 @@ fn bake_sources_mode() -> (BakeMode, u64) {
     })
 }
 
+/// For `VICTORY_BAKE_SOURCES`: the frame and the list of the last upload
+/// the texture pass recorded for each slot.
+static UPLOADS: std::sync::Mutex<Option<std::collections::HashMap<u32, (u64, usize)>>> = std::sync::Mutex::new(None);
+
+fn note_upload(index: u32, frame: u64, list: &HostList) {
+    let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    uploads.get_or_insert_with(Default::default).insert(index, (frame, list as *const HostList as usize));
+}
+
+/// Whether slot `index` (title record at `handle`) shows a texture in a
+/// piece of the pool another texture had before (`crate::pool::reused`)
+/// that no submitted list has uploaded into yet and `list` does not upload
+/// into in `frame`: what a draw reads there is the earlier texture's bytes.
+fn unwritten_reused(index: u32, handle: u64, frame: u64, list: &HostList) -> bool {
+    let Some(view) = crate::descriptor::view(handle) else {
+        return false;
+    };
+    let Some(&View::Shader(resource, _)) = crate::descriptor::host::placed_texture(&view).as_ref().or(Some(&view)) else {
+        return false;
+    };
+    let unwritten = crate::resource::made_copy(resource as This).is_some_and(|copy| {
+        copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none() && crate::pool::reused(&copy.texture)
+    });
+    let here = list as *const HostList as usize;
+    unwritten
+        && !UPLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|u| u.get(&index))
+            .is_some_and(|&(at, by)| at == frame && by == here)
+}
+
 /// [`BakeTables`] of pipeline `p`, if its pixel shader reads one table
 /// with a buffer of 304-byte records and constants and nothing else
 /// through tables.
@@ -258,6 +291,8 @@ struct BakeSources {
     ready: u32,
     /// Of those, placed textures with only part of their memory mapped.
     partly: u32,
+    /// Of those, ones that show another texture's bytes ([`unwritten_reused`]).
+    stale: Vec<u32>,
     /// Waiting in the queue of textures picked by index.
     queued: Vec<u32>,
     /// Of them: not due yet, held back for room, looked at with their
@@ -2274,15 +2309,16 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
-        let Some(mut sources) = self.bake_sources(tables, heap, host) else {
+        let Some(mut sources) = self.bake_sources(tables, heap, host, list) else {
             return;
         };
-        let waiting = !sources.queued.is_empty() || !sources.unmade.is_empty();
+        let waiting = !sources.queued.is_empty() || !sources.unmade.is_empty() || !sources.stale.is_empty();
         let ran = mode == BakeMode::Full && waiting;
         if ran {
             let frame = crate::frame::current();
-            host.texture_slots_requeue(&sources.unmade, frame);
-            let slots: Vec<u32> = sources.queued.iter().chain(&sources.unmade).copied().collect();
+            let again: Vec<u32> = sources.unmade.iter().chain(&sources.stale).copied().collect();
+            host.texture_slots_requeue(&again, frame);
+            let slots: Vec<u32> = sources.queued.iter().chain(&again).copied().collect();
             let served = host.texture_slots_queued(&slots, frame).into_iter().map(|(index, write, _)| (index, write));
             PASS_SOURCES.set(Some(served.collect()));
             // Its own bytes, within a quarter of a second.
@@ -2293,18 +2329,20 @@ impl State {
             PASS_BUDGET.set(None);
             PASS_SOURCES.set(None);
             // What is left for the count.
-            match self.bake_sources(tables, heap, host) {
+            match self.bake_sources(tables, heap, host, list) {
                 Some(after) => sources = after,
                 None => return,
             }
         }
         let ours = p.stages.iter().any(|s| s.shader.bakes || BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         let missing = (sources.queued.len() + sources.unmade.len()) as u64;
+        let elsewhere = sources.stale.len() as u32;
         // Bake draws; of them sampling something not on the card; of those,
         // not ours; sources waiting in the queue; made stale; ours; the
         // waiting ones by why ([`BakeSources::why`]); runs of `full`; draws
         // with a source on the card only in part, and such sources.
-        static TOTALS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+        // Draws with a source in a reused piece not written yet, and such sources.
+        static TOTALS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
         static LINES: AtomicU64 = AtomicU64::new(0);
         static SAID_MS: AtomicU64 = AtomicU64::new(0);
         let [not_due, held, unmapped, due] = sources.why.map(u64::from);
@@ -2322,11 +2360,13 @@ impl State {
             u64::from(ran),
             u64::from(sources.partly > 0),
             u64::from(sources.partly),
+            u64::from(elsewhere > 0),
+            u64::from(elsewhere),
         ]) {
             total.fetch_add(now, Ordering::Relaxed);
         }
         let frame = crate::frame::current();
-        if (missing > 0 || sources.partly > 0) && LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+        if (missing > 0 || sources.partly > 0 || elsewhere > 0) && LINES.fetch_add(1, Ordering::Relaxed) < 64 {
             let pixel = p.stages.iter().find(|s| s.shader.stage == "pixel").map_or("", |s| s.shader.hash.as_str());
             tracing::warn!(
                 frame,
@@ -2337,6 +2377,7 @@ impl State {
                 textures = sources.textures.len(),
                 on_the_card = sources.ready,
                 of_them_in_part = sources.partly,
+                in_a_reused_piece_not_written = elsewhere,
                 waiting = sources.queued.len(),
                 not_due,
                 held_for_room = held,
@@ -2352,7 +2393,7 @@ impl State {
         if now.saturating_sub(said) >= 1000
             && SAID_MS.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
-            let [draws, short, short_not_ours, waited, stale, ours, not_due, held, unmapped, due, runs, in_part, parts] =
+            let [draws, short, short_not_ours, waited, stale, ours, not_due, held, unmapped, due, runs, in_part, parts, other_list, others] =
                 TOTALS.each_ref().map(|t| t.load(Ordering::Relaxed));
             tracing::info!(
                 frame,
@@ -2369,6 +2410,8 @@ impl State {
                 full_runs = runs,
                 draws_with_a_source_in_part = in_part,
                 sources_in_part = parts,
+                draws_with_a_source_in_a_reused_piece_not_written = other_list,
+                such_sources = others,
                 "skin-bake draws and their own textures, so far (VICTORY_BAKE_SOURCES)"
             );
         }
@@ -2383,6 +2426,7 @@ impl State {
         tables: BakeTables,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
     ) -> Option<BakeSources> {
         let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(tables.slot)) else {
             return None;
@@ -2424,6 +2468,9 @@ impl State {
             }
             if host.texture_slot_made_from(index, handle) {
                 sources.ready += 1;
+                if unwritten_reused(index, handle, crate::frame::current(), list) {
+                    sources.stale.push(index);
+                }
                 // On the card, but with only part of its memory there now.
                 if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle) {
                     let first = crate::resource::first_mip(&desc);
@@ -2954,6 +3001,9 @@ impl State {
                 if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
                     served = false;
                     break;
+                }
+                if bake_sources_mode().0 != BakeMode::Off {
+                    note_upload(index, frame, list);
                 }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
