@@ -5425,7 +5425,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // With the texture blocks held under the queue's line
+    // (`crate::pool::gate`) the card has room again, and arenas would take it
+    // up to this mark at once; render targets then grow with no room test,
+    // and an arena is not given back: what is still to come of them counts
+    // (fxceless/victory-fork 2eade68c, GPL-3.0).
+    let to_come = if crate::pool::gate() { crate::resource::targets_room_kept() } else { 0 };
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len + to_come < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)

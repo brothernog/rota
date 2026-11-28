@@ -147,6 +147,12 @@ pub(crate) fn planning(latest: u64) -> u64 {
     state().window.planning(crate::host::now_ms(), latest)
 }
 
+/// The line the texture queue closes at, in bytes, with `latest` the budget
+/// asked now: [`CLOSE`] of the planning budget.
+pub(crate) fn line(latest: u64) -> u64 {
+    planning(latest) / 100 * CLOSE
+}
+
 /// Whether the texture queue may make more copies with `projected` bytes in
 /// use (what is kept for copies not made yet counted in) and `latest` the
 /// budget asked now.
