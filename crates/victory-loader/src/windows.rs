@@ -92,7 +92,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if recording || std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
-        tracing::info!(applied, recording, "title watchdog hooks ({} or VICTORY_RECORD)", crate::hooks::NO_WATCHDOG_ENV);
+        // Every image loaded comes here; only the title's own build has the
+        // patches (the others answer 0, and a mismatch of bytes warns).
+        if applied > 0 {
+            tracing::info!(applied, recording, "title watchdog hooks ({} or VICTORY_RECORD)", crate::hooks::NO_WATCHDOG_ENV);
+        }
     }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
