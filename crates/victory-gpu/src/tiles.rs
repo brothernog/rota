@@ -84,6 +84,13 @@ pub(crate) static TRIED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// tiles, of more than a heap, or packed; packed levels of no tiles or more
 /// than a heap. The last tiling of each kind is kept for the status line.
 pub(crate) static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start, over the detilings of textures made level by level
+/// (`texture.rs` `count_cut`): the detilings; of their levels with blocks
+/// of their own, those held, those below the first level a view shows,
+/// those past the start of a neighbour in the span, those not mapped; and
+/// the detilings that found such a neighbour at all.
+pub(crate) static CUT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static LAST_REFUSED: Mutex<String> = Mutex::new(String::new());
 
 /// Whether textures are made this way: the switch
@@ -738,6 +745,20 @@ pub(crate) fn status() {
                 LAST_REFUSED.lock().unwrap_or_else(|e| e.into_inner())
             );
         }
+    }
+    let c: Vec<u64> = CUT.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    if c[0] > 0 {
+        tracing::info!(
+            "levels on demand, why levels are not held: {} detilings ({} with a neighbour in the span); of their \
+             levels with blocks of their own {} held, {} below the first level a view shows, {} past a neighbour's \
+             start, {} not mapped",
+            c[0],
+            c[5],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+        );
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {

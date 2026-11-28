@@ -1210,6 +1210,36 @@ impl Staging {
         held
     }
 
+    /// For the levels-on-demand status line (`crate::tiles::CUT`): of the
+    /// levels with their own blocks (not the shared smallest ones), why
+    /// those not held are not: below the first level a view shows, past
+    /// the start of a neighbour placed in this one's span, or not mapped.
+    fn count_cut(&self, [first, limit]: [u64; 2], held: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mips = &self.layout.mips;
+        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+            return;
+        }
+        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
+        let mut cut = [1u64, 0, 0, 0, 0, u64::from(limit != u64::MAX)];
+        for level in 0..tail {
+            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
+            let i = if held & (1 << level) != 0 {
+                1
+            } else if (level as u64) < first || (level as u32) < self.first {
+                2
+            } else if end > limit {
+                3
+            } else {
+                4
+            };
+            cut[i] += 1;
+        }
+        for (count, n) in crate::tiles::CUT.iter().zip(cut) {
+            count.fetch_add(n, Relaxed);
+        }
+    }
+
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     fn forget(&self) {
@@ -1513,6 +1543,7 @@ impl Staging {
             // memory here would be shown without its texels.
             let held = self.held_levels(judged) & (u32::MAX << self.first.min(31));
             self.detiled.store(held, Relaxed);
+            self.count_cut(judged, held);
             held
         } else {
             u32::MAX
