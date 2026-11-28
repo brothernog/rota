@@ -65,7 +65,7 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize 
 }
 
 /// Environment variable that pins the title's internal render scale
-/// (`0.2..=1.0` of the output size). Testing lever, off by default.
+/// (`0.2..=2/3` of the output size). Testing lever, off by default.
 pub(crate) const RENDER_SCALE_ENV: &str = "VICTORY_RENDER_SCALE";
 /// Environment variable that makes the title use its own temporal upscaler
 /// on every console profile (Series S otherwise picks FSR).
@@ -90,12 +90,12 @@ const OWN_UPSCALER: Patch<'static> = Patch {
 
 /// Read-only float constants of this build usable as the FSR scale:
 /// value, RVA.
-const FSR_SCALES: [(f32, usize); 4] = [
-    (0.5, 0x5fc6edc),
-    (0.4, 0x5fc6f90),
-    (1.0 / 3.0, 0x615a240),
-    (0.75, 0x6159b04),
-];
+const FSR_SCALES: [(f32, usize); 3] = [(0.5, 0x5fc6edc), (0.4, 0x5fc6f90), (1.0 / 3.0, 0x615a240)];
+
+/// The highest scale taken: the own upscaler's default minimum. Above it
+/// the minimum passes the sizes the title made for it, and 0.75 ended the
+/// title in its own assertion about 15 s in on an RTX 3050.
+const MAX_SCALE: f32 = 2.0 / 3.0;
 
 /// The render-scale patches for `scale`, with the image at `base`:
 /// - the own upscaler's minimum scale (an immediate, 2/3 by default) set to
@@ -144,7 +144,7 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
         }
         None => tracing::warn!(
             scale,
-            "no FSR constant for this scale (0.5, 0.4, 1/3, 0.75); FSR keeps its own (use {OWN_UPSCALER_ENV}=1)"
+            "no FSR constant for this scale (0.5, 0.4, 1/3); FSR keeps its own (use {OWN_UPSCALER_ENV}=1)"
         ),
     }
     patches
@@ -153,7 +153,7 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
 /// The scale `VICTORY_RENDER_SCALE` asks for, if valid.
 fn parse_scale(text: &str) -> Option<f32> {
     let v: f32 = text.trim().parse().ok()?;
-    (0.2..=1.0).contains(&v).then_some(v)
+    (0.2..=MAX_SCALE + 1e-4).contains(&v).then_some(v)
 }
 
 /// Applies the resolution levers asked for in the environment
@@ -193,7 +193,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
                     applied += usize::from(unsafe { apply(base, &p) });
                 }
             }
-            None => tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0"),
+            None => tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=0.6667; nothing patched"),
         }
     }
     applied
@@ -231,7 +231,9 @@ mod tests {
     #[test]
     fn scales_outside_the_floor_are_refused() {
         assert_eq!(parse_scale("0.5"), Some(0.5));
-        assert_eq!(parse_scale(" 1 "), Some(1.0));
+        assert_eq!(parse_scale(" 0.6667 "), Some(0.6667));
+        assert_eq!(parse_scale("0.75"), None);
+        assert_eq!(parse_scale("1"), None);
         assert_eq!(parse_scale("0.1"), None);
         assert_eq!(parse_scale("1.5"), None);
         assert_eq!(parse_scale("half"), None);
