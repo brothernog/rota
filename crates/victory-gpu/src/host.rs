@@ -252,8 +252,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                 let mut made: Option<ID3D12Resource> = None;
+                let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
                 device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                    &props,
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -269,7 +270,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                     None,
                     &mut made,
                 )?;
-                made.ok_or_else(windows::core::Error::empty)
+                made.inspect(|b| crate::pcmem::committed(&props, b)).ok_or_else(windows::core::Error::empty)
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
@@ -6632,6 +6633,7 @@ impl HostList {
                         )
                         .ok()?;
                 }
+                crate::pcmem::committed(&readback, back.as_ref()?);
                 Some((heap?, back?))
             })
             .as_ref()
@@ -9069,6 +9071,9 @@ impl Host {
                 &mut buffer,
             )
         };
+        if let Some(b) = &buffer {
+            crate::pcmem::committed(&heap, b);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -9113,6 +9118,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    crate::pcmem::committed(&heap, b);
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10327,6 +10333,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    crate::pcmem::committed(&heap, b);
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))

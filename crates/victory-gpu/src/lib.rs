@@ -75,6 +75,8 @@ pub mod shader_cache;
 mod memory;
 mod overlay;
 #[cfg(windows)]
+mod pcmem;
+#[cfg(windows)]
 mod residency;
 mod pixels;
 #[cfg(windows)]
