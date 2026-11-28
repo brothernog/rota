@@ -742,8 +742,9 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    // A texture with levels on demand uploads every level (zeros where not held).
-    let first = if crate::resource::held_only() && crate::resource::host_tiled(resource).is_none() { first } else { 0 };
+    // Levels on demand too: the levels before `first` have no tiles and read
+    // zeros, so staging them only cost reads and system memory.
+    let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1508,7 +1509,9 @@ impl Staging {
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
+            // Only the levels this buffer stages: one before `first` given
+            // memory here would be shown without its texels.
+            let held = self.held_levels(judged) & (u32::MAX << self.first.min(31));
             self.detiled.store(held, Relaxed);
             held
         } else {

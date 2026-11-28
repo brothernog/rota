@@ -78,6 +78,14 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// this module does not handle; made level by level.
 pub(crate) static TRIED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Since the start, tilings [`Tiled::make`] did not handle, by why: the
+/// card gave no tiles; its standard and packed levels do not add up to the
+/// texture's (or more standard ones than asked for); a standard level of no
+/// tiles, of more than a heap, or packed; packed levels of no tiles or more
+/// than a heap. The last tiling of each kind is kept for the status line.
+pub(crate) static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LAST_REFUSED: Mutex<String> = Mutex::new(String::new());
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -307,7 +315,16 @@ impl Tiled {
             );
         }
         let standard_levels = u32::from(packed.NumStandardMips);
-        if total == 0 || standard_levels + u32::from(packed.NumPackedMips) != levels || standard_levels > count {
+        if total == 0 {
+            REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if standard_levels + u32::from(packed.NumPackedMips) != levels || standard_levels > count {
+            REFUSED[1].fetch_add(1, Ordering::Relaxed);
+            *LAST_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+                "levels {levels}, tiles {total}, standard {standard_levels}, packed {} ({} tiles), tilings given {count}",
+                packed.NumPackedMips, packed.NumTilesForPackedMips
+            );
             return None;
         }
         let mut standard = Vec::with_capacity(standard_levels as usize);
@@ -318,12 +335,18 @@ impl Tiled {
                 .and_then(|n| n.checked_mul(u32::from(tiling.DepthInTiles)))
                 .unwrap_or(0);
             if tiles == 0 || tiles > HEAP_TILES || tiling.StartTileIndexInOverallResource == D3D12_PACKED_TILE {
+                REFUSED[2].fetch_add(1, Ordering::Relaxed);
+                *LAST_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+                    "levels {levels}, tiles {total}, a standard level of {tiles} tiles starting at {}",
+                    tiling.StartTileIndexInOverallResource
+                );
                 return None;
             }
             standard.push(tiles);
         }
         let packed_tiles = if packed.NumPackedMips > 0 { packed.NumTilesForPackedMips } else { 0 };
         if (packed.NumPackedMips > 0 && packed_tiles == 0) || packed_tiles > HEAP_TILES {
+            REFUSED[3].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let full = u64::from(total) * TILE;
@@ -706,6 +729,18 @@ pub(crate) fn status() {
             t[5],
             t[6],
         );
+        let r: Vec<u64> = REFUSED.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        if r.iter().any(|&n| n > 0) {
+            tracing::info!(
+                "levels on demand, tilings not handled: {} no tiles, {} levels that do not add up, {} a standard level \
+                 not handled, {} packed levels not handled; the last: {}",
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                LAST_REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+            );
+        }
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {
