@@ -5400,8 +5400,8 @@ impl<'a> Lower<'a> {
     /// source saw it in the title's tiled water light: a tile's least and greatest depth in
     /// LDS, set to "none yet" by thread (0,0) after the lanes off the water have left (dark
     /// slabs on the water along the horizon). With `VICTORY_LDS_FIRST_INIT=1` the first thread
-    /// always sets it up. In a replay on an RTX 3050 it changed six programs, under 0.02% of
-    /// the picture, and made the costlier of them slower; so it is off unless asked. Ported
+    /// always sets it up. In a replay on an RTX 3050 it changed six programs but neither the
+    /// picture (beyond what differs from run to run) nor their cost; so it is off unless asked. Ported
     /// from trustno1-coder/VIctory-NVIDIA 64d4931 (GPL-3.0), where it is on unless set to 0.
     fn first_thread_init(
         &mut self,
