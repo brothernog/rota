@@ -99,7 +99,21 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let Some(at) = reserve(blocks * BLOCK) else {
+                    // [4 GiB, 2^37) is full (other modules' mappings): `None`
+                    // makes the title abort ("failed to allocate upload
+                    // buffer"). The process heap instead, as with
+                    // `VICTORY_UPLOAD_LOW=0`: shaders that read it by address
+                    // read zeros, but the title goes on.
+                    // Ported from Vertex 6f8e345 (GPL-3.0).
+                    static FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let k = FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if k <= 8 || k.is_power_of_two() {
+                        let error = std::io::Error::last_os_error();
+                        tracing::warn!(bytes = blocks * BLOCK, fallbacks = k, %error, "no room for lists' upload memory below 2^37: from the process heap");
+                    }
+                    return Some(Upload(Kind::Heap(vec![0; len])));
+                };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });

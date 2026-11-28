@@ -551,6 +551,48 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given ([`PAGES`]).
+const FIRST_PAGE: usize = 0x10_0000;
+
+/// Page numbers end below this: the title keeps them in 21 bits ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits, then the lowest run of
+    /// `n` freed ones. `None` if no such run exists. Numbers given on and on
+    /// pass the 21 bits after about 124 GiB of pages allocated in all, which
+    /// a long session that streams reaches.
+    ///
+    /// Ported from ruff-lab 31b9414 (GPL-3.0).
+    fn take_pages(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        if let Some(end) = self.next_page.checked_add(len).filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| tracing::info!("page numbers reach the title's 21 bits: freed ones given again"));
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside sorted `used`.
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -638,7 +680,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -753,8 +795,12 @@ fn allocate_physical(n: usize, per: usize) -> Option<usize> {
         }));
     }
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take_pages(n) else {
+        drop(table);
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of 21-bit page numbers");
+        // The sections made so far close as `sections` drops.
+        return None;
+    };
     let mut number = first;
     for section in sections {
         for index in 0..section.pages {
@@ -2799,6 +2845,22 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages { next_page: PAGE_LIMIT - 2 * FRAMES, pages: HashMap::new() };
+        assert_eq!(table.take_pages(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Past the limit: the lowest free run, nothing if none is long enough.
+        assert_eq!(table.take_pages(3), Some(FIRST_PAGE));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([FIRST_PAGE], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        assert_eq!(free_run([FIRST_PAGE, FIRST_PAGE + 2 * FRAMES], FRAMES), Some(FIRST_PAGE + FRAMES));
+        assert_eq!(free_run([FIRST_PAGE, FIRST_PAGE + 2 * FRAMES], 2 * FRAMES), Some(FIRST_PAGE + 3 * FRAMES));
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!(((p >> 4) & 0x1f_ffff) << 4, p);
     }
 
     /// `n` pages of one new allocation, in sections of at most `per` pages.
