@@ -1231,7 +1231,9 @@ struct Hosted {
 
 /// Whether a texture the title places in memory is read, kept and uploaded
 /// from the first level its views show on (`VICTORY_HELD_LEVELS=0`: whole,
-/// as before). Such a title describes every level of a texture and views it
+/// as before). Textures given levels on demand (`crate::tiles`) are kept
+/// whole either way; the rest keep this with levels on demand on too (it
+/// used to turn this off for every texture, and the card filled up). Such a title describes every level of a texture and views it
 /// from the first one it holds; the memory of the larger ones is the next
 /// texture's, or nothing. Of two recorded world frames the levels some slot
 /// shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host copies, and
@@ -1241,7 +1243,7 @@ struct Hosted {
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
+        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0")
     })
 }
 
@@ -1595,13 +1597,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
         if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+            use crate::tiles::TRIED;
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
             let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            let big = bytes >= crate::tiles::floor();
             let partly = readable
-                && bytes >= crate::tiles::floor()
+                && big
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
@@ -1610,6 +1614,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 .as_ref()
                 .zip(crate::host::host())
                 .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+            TRIED[0].fetch_add(1, Relaxed);
+            let why = if !big {
+                1
+            } else if !readable {
+                2
+            } else if !partly {
+                3
+            } else if reserved.is_none() {
+                4
+            } else if cut.is_none() {
+                5
+            } else {
+                6
+            };
+            TRIED[why].fetch_add(1, Relaxed);
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -1620,7 +1639,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && tiled.is_none() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);

@@ -71,6 +71,13 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// Since the start, of the placed textures of a fitting shape whose host
+/// copy was made with the switch on: all of them, then by what came of
+/// them (`resource.rs`): under the floor; a layout the upload cannot read;
+/// holding every level when made; the reserved texture refused; a tiling
+/// this module does not handle; made level by level.
+pub(crate) static TRIED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -686,6 +693,20 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 /// the mapping calls cost since the line before.
 pub(crate) fn status() {
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let t: Vec<u64> = TRIED.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    if t[0] > 0 {
+        tracing::info!(
+            "levels on demand, textures looked at: {} ({} under the floor, {} unreadable layout, {} holding every level, \
+             {} reserved texture refused, {} tiling not handled, {} made level by level)",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[4],
+            t[5],
+            t[6],
+        );
+    }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {
         return;
