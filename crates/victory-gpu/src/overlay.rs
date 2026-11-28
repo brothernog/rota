@@ -338,6 +338,37 @@ fn log_pc(s: &Stats) {
         unaccounted_gb = rest.map(|r| (r * 1000.0).round() / 1000.0),
         "PC memory the card sees, ours by kind"
     );
+    let staging = crate::pool::staging_use()
+        .map_or_else(String::new, |(n, bytes, held)| format!("; staging blocks: {n} of {} MB, pieces in them {} MB", bytes >> 20, held >> 20));
+    let blocks = if crate::blocks::on() {
+        let [pc, card] = crate::blocks::blocks();
+        format!("; small-buffer blocks (VICTORY_BUFFER_BLOCKS=1): {pc} in the PC's memory, {card} in the card's")
+    } else {
+        String::new()
+    };
+    tracing::info!("PC memory by the line that asked for it: {}{staging}{blocks}", by_site(&crate::pcmem::sites()));
+}
+
+/// The census's sites holding 1 MB or more, most first (16 at most), as
+/// `file:line kind MB xobjects`.
+fn by_site(rows: &[crate::pcmem::SiteRow]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .filter(|r| r.1 >= 1 << 20)
+        .take(16)
+        .map(|(site, bytes, n)| {
+            let at = site.map_or_else(
+                || "other lines".to_owned(),
+                |(s, kind)| {
+                    // From the crate's `src` on.
+                    let file = s.file().rsplit_once("src").map_or(s.file(), |(_, r)| r.trim_start_matches(['/', '\\']));
+                    format!("{file}:{} {kind:?}", s.line())
+                },
+            );
+            format!("{at} {} MB x{n}", bytes >> 20)
+        })
+        .collect();
+    if rows.is_empty() { "none of 1 MB".to_owned() } else { rows.join("; ") }
 }
 
 /// Whether a window of this process is in front.
@@ -797,6 +828,15 @@ mod tests {
         let s = Stats { vram: Some([7.0, 5.0, 8.0, 5.5]), pc: [1.0, 0.5, 2.0, 0.25, 0.0], ..Stats::default() };
         let row = csv_row(2.0, &s);
         assert!(row.ends_with(",1.000,0.500,2.000,0.250,0.000,3.750,1.750"), "{row}");
+    }
+
+    #[test]
+    fn sites_are_named_from_the_crate_source_on() {
+        use crate::pcmem::Kind;
+        let here = std::panic::Location::caller();
+        let line = by_site(&[(Some((here, Kind::Upload)), 64 << 20, 2), (None, 3 << 20, 9), (Some((here, Kind::Readback)), 4096, 1)]);
+        assert_eq!(line, format!("overlay.rs:{} Upload 64 MB x2; other lines 3 MB x9", here.line()));
+        assert_eq!(by_site(&[]), "none of 1 MB");
     }
 
     #[test]

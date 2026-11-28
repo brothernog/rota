@@ -123,9 +123,13 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]);
+/// `VICTORY_SEND_SPARE_MB` sets it. Without `on_card` it is upload memory,
+/// the PC's.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *MB.get_or_init(|| std::env::var("VICTORY_SEND_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    set.map_or(if on_card() { 256 << 20 } else { 768 << 20 }, |mb| mb << 20)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

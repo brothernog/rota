@@ -231,8 +231,11 @@ pub(crate) enum From {
     Section(usize),
 }
 
-/// Opens a heap on memory the process has.
+/// Opens a heap on memory the process has (counted under the caller's line,
+/// [`crate::pcmem`]).
+#[track_caller]
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    let site = std::panic::Location::caller();
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
     let opened: ID3D12Heap = unsafe {
@@ -242,7 +245,7 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
             From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
     }?;
-    crate::pcmem::title(&opened);
+    crate::pcmem::title(&opened, site);
     Ok(opened)
 }
 
@@ -726,7 +729,7 @@ impl Rig {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), state, None, &mut buffer)?
         };
-        buffer.inspect(|b| crate::pcmem::committed(&heap, b)).ok_or_else(windows::core::Error::empty)
+        buffer.inspect(|b| crate::pcmem::committed(&heap, b, std::panic::Location::caller())).ok_or_else(windows::core::Error::empty)
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
@@ -1109,7 +1112,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             &mut buffer,
         );
         if let (Ok(()), Some(buffer)) = (made, buffer) {
-            crate::pcmem::committed(&heap, &buffer);
+            crate::pcmem::committed(&heap, &buffer, std::panic::Location::caller());
             let speed = rig.copy_ms(&buffer, bytes as u64).ok();
             p.lines.push(format!("cost, for comparison: the card copies {mb} MB out of a shared buffer of today's kind in {} ms", ms(speed)));
         }

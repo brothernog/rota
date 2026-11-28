@@ -77,6 +77,8 @@ mod overlay;
 #[cfg(windows)]
 mod pcmem;
 #[cfg(windows)]
+mod blocks;
+#[cfg(windows)]
 mod residency;
 mod pixels;
 #[cfg(windows)]
