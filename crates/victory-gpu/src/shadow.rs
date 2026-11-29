@@ -575,12 +575,12 @@ fn window_bar_for(start: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 }
 
 /// The card's bytes free for windows moved to card memory the CPU maps: up to
-/// 97 % of the lowest budget of the last 2 s (`crate::vram::planning`), as
+/// 97 % of the lowest budget of the last 2 s (`crate::rebar::low_budget`), as
 /// card copies of title buffers go with their room kept from the texture
 /// queue, which keeps this room too (`crate::rebar::kept`).
 fn bar_room(host: &crate::host::Host) -> Option<u64> {
     let [budget, used, ..] = host.video_memory()?;
-    Some((crate::vram::planning(budget) / 100 * 97).saturating_sub(used))
+    Some((crate::rebar::low_budget(budget) / 100 * 97).saturating_sub(used))
 }
 
 /// Whether `buffer` lies in the card's own memory.
@@ -618,12 +618,13 @@ pub(crate) fn bar_pick() {
                 continue;
             }
             let [heat, read, copied, _, us] = s.bar.take();
-            // Held by nothing but its copy: no slot shows it (a title slot
-            // finds its copy again by address at each draw, and would show the
-            // old buffer while refreshes went to the new one) and no list keeps
-            // it. Lists holding the copy itself refresh it as they were
-            // recorded with it.
-            let free = crate::host::references(&s.buffer) == 1;
+            // As `let_go_idle` has it: only the table holds the copy and only
+            // the copy its buffer. No slot shows it (a title slot finds its
+            // copy again by address at each draw, and would show the old
+            // buffer while refreshes went to the new one), and no thread is
+            // between finding it and putting it in a slot
+            // (`descriptor::host::make` holds the copy meanwhile).
+            let free = Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
             if s.mapped {
                 there = (there.0 + 1, there.1 + s.len);
                 took = [took[0] + read, took[1] + copied, took[2] + us];
@@ -647,8 +648,7 @@ pub(crate) fn bar_pick() {
     };
     crate::rebar::line(there, took);
     for shadow in gone {
-        // Lists not yet reset may still hold it; it goes with the last of
-        // them, after the submissions running now.
+        // After the submissions running now.
         crate::host::retire(shadow);
     }
 }

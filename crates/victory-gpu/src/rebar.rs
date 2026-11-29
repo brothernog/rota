@@ -19,18 +19,36 @@
 //!
 //! A move lets the window go and marks its range: the next ask makes the
 //! new copy, in the card's memory, and copies the window whole again. It is
-//! only done while no descriptor slot holds the window's buffer: a title
-//! slot finds its copy again by title address at each draw
-//! (`descriptor::host::buffer_copy`), so after a swap it would show the old
-//! buffer while refreshes went to the new one. A hot window that is held
-//! is only marked, and goes to the card's memory when it is next made.
+//! only done on `let_go_idle`'s rule (only the table holds the copy, only
+//! the copy its buffer), idle or not: a title slot finds its copy again by
+//! title address at each draw (`descriptor::host::buffer_copy`), so after a
+//! swap under a slot it would show the old buffer while refreshes went to
+//! the new one. A hot window that is held is only marked, and goes to the
+//! card's memory when it is next made.
 //!
 //! The bytes not yet taken are kept free from the texture queue
 //! ([`kept`], counted as used by `resource::room`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The lowest card budget asked here in the last 2 s, `latest` (asked now)
+/// among them: the system's budget swings by hundreds of MB several times a
+/// second (`crate::vram::planning` has samples only with its controller on).
+pub(crate) fn low_budget(latest: u64) -> u64 {
+    static SEEN: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+    let now = crate::host::now_ms();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    while seen.front().is_some_and(|&(at, _)| at + 2000 < now) {
+        seen.pop_front();
+    }
+    // A sample each 50 ms at most, or a lower one.
+    if latest > 0 && seen.back().is_none_or(|&(at, budget)| now >= at + 50 || latest < budget) {
+        seen.push_back((now, latest));
+    }
+    seen.iter().map(|s| s.1).min().unwrap_or(latest)
+}
 
 /// The most bytes of windows in card memory the CPU maps; 0: off.
 pub(crate) fn most() -> u64 {
@@ -138,7 +156,8 @@ pub(crate) struct Seen {
     pub(crate) mapped: bool,
     /// Its card side is in the card's own memory: moving it frees as much.
     pub(crate) carded: bool,
-    /// Nothing but its copy holds its buffer: it may be let go now.
+    /// Only the table holds the copy and only the copy its buffer: it may be
+    /// let go now.
     pub(crate) free: bool,
     pub(crate) written: bool,
 }
