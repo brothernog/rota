@@ -84,6 +84,8 @@ mod vram;
 mod residency;
 mod pixels;
 #[cfg(windows)]
+mod rebar;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;

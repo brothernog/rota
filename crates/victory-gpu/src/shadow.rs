@@ -99,6 +99,8 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// With `crate::rebar`: what the window cost lately.
+    bar: crate::rebar::Cost,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -302,6 +304,12 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
 pub(crate) fn card_room_kept() -> u64 {
+    // And what is kept for windows in card memory the CPU maps.
+    buffers_room_kept() + crate::rebar::kept()
+}
+
+/// [`card_room_kept`] for card copies of title buffers.
+fn buffers_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
@@ -499,11 +507,15 @@ fn window_mapped_most() -> u64 {
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
-static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+use crate::rebar::BYTES as WINDOW_MAPPED_BYTES;
 
-/// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
-/// to be there ([`window_mapped_most`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+/// A buffer for a window of `size` bytes at `start` in card memory the CPU
+/// maps, if it is to be there ([`window_mapped_most`], or `crate::rebar`'s
+/// choice).
+fn window_mapped_for(start: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if crate::rebar::on() {
+        return window_bar_for(start, size);
+    }
     let most = window_mapped_most();
     if most == 0 {
         return None;
@@ -523,6 +535,130 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     made
+}
+
+/// [`window_mapped_for`] with `crate::rebar`: a window learned hot, while the
+/// card has room, or one that would get a card side in the card's own memory
+/// (as [`window_room_for`] decides: no more of the card is taken).
+///
+/// shortcut: a window moved in to take the room of a cold one finds the room
+/// only once that one's buffer is let go (after the submissions running
+/// then); made meanwhile it stays where windows were, and the next pick
+/// moves it again.
+fn window_bar_for(start: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    use crate::rebar::Mark;
+    let host = host()?;
+    let room = match crate::rebar::mark((start, size)) {
+        Some(Mark::Hot) => bar_room(host).is_some_and(|room| size <= room),
+        Some(Mark::Cold | Mark::Written) => false,
+        None => {
+            let most = window_card_most();
+            most != 0
+                && cards()
+                && host.card_ready()
+                && host.video_memory().is_none_or(|[budget, used, ..]| used + size <= budget / 10 * 8)
+                && WINDOW_CARD_BYTES.load(Ordering::Relaxed) + size <= most
+        }
+    };
+    if !room {
+        return None;
+    }
+    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > crate::rebar::most() {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// The card's bytes free for windows moved to card memory the CPU maps: up to
+/// 97 % of the lowest budget of the last 2 s (`crate::rebar::low_budget`), as
+/// card copies of title buffers go with their room kept from the texture
+/// queue, which keeps this room too (`crate::rebar::kept`).
+fn bar_room(host: &crate::host::Host) -> Option<u64> {
+    let [budget, used, ..] = host.video_memory()?;
+    Some((crate::rebar::low_budget(budget) / 100 * 97).saturating_sub(used))
+}
+
+/// Whether `buffer` lies in the card's own memory.
+fn in_card_memory(buffer: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L1};
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live buffer; writes `heap` only.
+    let ok = unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.is_ok();
+    ok && (heap.Type == D3D12_HEAP_TYPE_DEFAULT || heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
+}
+
+/// With `crate::rebar`, once a second before a submission (beside
+/// [`let_go_idle`], under the same lock): the windows that cost the most are
+/// let go to be made again in card memory the CPU maps, and the ones that make
+/// way or that shaders now write are let go to be made again as before
+/// ([`crate::rebar::pick`]).
+pub(crate) fn bar_pick() {
+    if !crate::rebar::on() {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let room = bar_room(host).unwrap_or(0);
+    let mut there = (0, 0);
+    let mut took = [0; 3];
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // A copy that stands under several keys does not move.
+        let mut keys: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        for s in map.values() {
+            *keys.entry(Arc::as_ptr(s) as usize).or_default() += 1;
+        }
+        let mut seen = Vec::with_capacity(keys.len());
+        for (key, s) in map.iter() {
+            if s.place.is_some() || keys.get(&(Arc::as_ptr(s) as usize)) != Some(&1) {
+                continue;
+            }
+            let [heat, read, copied, _, us] = s.bar.take();
+            // As `let_go_idle` has it: only the table holds the copy and only
+            // the copy its buffer. No slot shows it (a title slot finds its
+            // copy again by address at each draw, and would show the old
+            // buffer while refreshes went to the new one), and no thread is
+            // between finding it and putting it in a slot
+            // (`descriptor::host::make` holds the copy meanwhile).
+            let free = Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
+            if s.mapped {
+                there = (there.0 + 1, there.1 + s.len);
+                took = [took[0] + read, took[1] + copied, took[2] + us];
+                if s.written() && !free {
+                    crate::rebar::written(*key);
+                }
+            }
+            seen.push(crate::rebar::Seen {
+                key: *key,
+                len: s.len,
+                heat,
+                mapped: s.mapped,
+                carded: s.card.is_some() && in_card_memory(&s.buffer),
+                free,
+                written: s.written(),
+            });
+        }
+        let plan = crate::rebar::pick(&seen, WINDOW_MAPPED_BYTES.load(Ordering::Relaxed), crate::rebar::most(), room);
+        crate::rebar::decided(&plan);
+        plan.promote.iter().chain(plan.demote.iter().map(|(key, _)| key)).filter_map(|key| map.remove(key)).collect()
+    };
+    crate::rebar::line(there, took);
+    for shadow in gone {
+        // After the submissions running now.
+        crate::host::retire(shadow);
+    }
+}
+
+/// With `crate::rebar`: a refresh of a window asked for `read` bytes and
+/// copied `copied` in `us`.
+pub(crate) fn note_refresh(shadow: &Shadow, read: u64, copied: u64, us: u64) {
+    if shadow.window && crate::rebar::on() {
+        shadow.bar.refreshed(read, copied, us);
+    }
 }
 
 /// Whether windows outside buffers have two sides too, so that submissions
@@ -641,6 +777,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
+            if shadow.window && crate::rebar::on() {
+                shadow.bar.sent(ranges.iter().map(|r| (r.1 - r.0) as u64).sum());
+            }
             out.push((shadow, ranges));
         }
         true
@@ -3114,6 +3253,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            bar: Default::default(),
             place: None,
         }
     }
@@ -3935,6 +4075,9 @@ impl Shadow {
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        if same {
+            note_refresh(self, (to - from) as u64, 0, 0);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5547,7 +5690,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(keep(Arc::new(Shadow::placed(placed, start, len, true))));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    if let Some((buffer, data)) = window_mapped_for(start, len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
